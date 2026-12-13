@@ -138,11 +138,13 @@
   window.formatExerciseDisplayName = formatExerciseDisplayName;
 
   function calculateBrzycki1RM(weight, reps) {
+    if (typeof HG_PHYSIO_ENGINE !== "undefined" && typeof HG_PHYSIO_ENGINE.calculateBrzycki1RM === "function") {
+      return HG_PHYSIO_ENGINE.calculateBrzycki1RM(weight, reps);
+    }
     const w = Number(weight) || 0;
     const r = Number(reps) || 0;
     if (w <= 0 || r <= 0) return 0;
-    if (r === 1) return w;
-    if (r >= 37) return w; // Guard against negative or 0 denominator in Brzycki formula: 37 - reps
+    if (r === 1 || r >= 37) return Math.round(w * 10) / 10;
     return Math.round(w * (36 / (37 - r)) * 10) / 10;
   }
   window.calculateBrzycki1RM = calculateBrzycki1RM;
@@ -4001,24 +4003,14 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
     const [typeFilter, setTypeFilter] = useState("all");
     const [visibleLimit, setVisibleLimit] = useState(50);
     const logsList = Array.isArray(data?.logs) ? data.logs : [];
-    const sortedAll = [...logsList].sort((a, b) => b.date.localeCompare(a.date) || String(b.id).localeCompare(String(a.id)));
-    const q = searchQuery.trim().toLowerCase();
-    const filtered = sortedAll.filter(log => {
-      if (typeFilter === "exercise" && log.type === "run") return false;
-      if (typeFilter === "run" && log.type !== "run") return false;
-      if (typeFilter === "pr" && !(log.type === "exercise" && I.ye(logsList, log.exerciseId, log))) return false;
-      if (q) {
-        const found = log.type === "exercise" ? findExercise(data, log.sessionId, log.exerciseId) : null;
-        const haystack = [
-          log.exerciseName,
-          found?.exercise?.name,
-          log.notes,
-          log.date
-        ].filter(Boolean).join(" ").toLowerCase();
-        if (!haystack.includes(q)) return false;
-      }
-      return true;
-    });
+    const filtered = (typeof HG_PHYSIO_ENGINE !== "undefined" && typeof HG_PHYSIO_ENGINE.filterHistoryLogs === "function")
+      ? HG_PHYSIO_ENGINE.filterHistoryLogs(logsList, {
+          searchQuery,
+          typeFilter,
+          resolveActiveName: log => log.type === "exercise" ? findExercise(data, log.sessionId, log.exerciseId)?.exercise?.name : "",
+          isPrFn: I.ye
+        })
+      : [...logsList].sort((a, b) => b.date.localeCompare(a.date) || String(b.id).localeCompare(String(a.id)));
     const sorted = filtered.slice(0, visibleLimit);
 
     async function remove(log) {
@@ -5004,25 +4996,7 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
     const logsList = Array.isArray(data?.logs) ? data.logs : [];
     const completedMonth = logsList.filter(log => (log.date || "").slice(0, 7) === (I.W ? I.W() : new Date().toISOString()).slice(0, 7)).length;
 
-    // 1. Ingest flat schema logs, legacy multi-exercise logs, and run logs
-    const flatLogs = [];
-    const runLogs = [];
-    const idToActiveEx = new Map();
-    const normToActiveExId = new Map();
-    const runSessionNames = new Map();
-    (Array.isArray(data?.sessions) ? data.sessions : []).forEach(s => {
-      if (!s) return;
-      if (s.type === "run") runSessionNames.set(s.id, s.name || "Run");
-      (s.groups || []).forEach(g => {
-        (g.exercises || []).forEach(ex => {
-          if (!ex?.id) return;
-          idToActiveEx.set(ex.id, ex);
-          const norm = normalizeExerciseName(ex.name);
-          if (norm && !normToActiveExId.has(norm)) normToActiveExId.set(norm, ex.id);
-        });
-      });
-    });
-
+    // 1 & 2. Group strength and run logs via canonical exerciseId engine helper
     const calcTonnage = (setsArr, isBw) => {
       if (typeof HG_PHYSIO_ENGINE !== "undefined" && typeof HG_PHYSIO_ENGINE.computeSessionTonnage === "function") {
         return HG_PHYSIO_ENGINE.computeSessionTonnage(setsArr, isBw);
@@ -5031,159 +5005,27 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
       return Math.round(setsArr.reduce((sum, s) => sum + (s.weight > 0 ? s.weight * s.reps : 0), 0) * 10) / 10;
     };
 
-    logsList.forEach(log => {
-      if (!log) return;
-      if (log.type === "run" || log.sessionId === "run") {
-        const dist = Number(log.distance);
-        const dur = Number(log.duration);
-        const runId = log.sessionId || log.exerciseId || "run";
-        runLogs.push({
-          id: log.id,
-          parentId: log.id,
-          type: "run",
-          canonicalKey: `run:${runId}`,
-          canonicalName: runSessionNames.get(runId) || log.exerciseName || "Run",
-          date: log.date || "",
-          timestamp: log.timestamp || (log.date ? new Date(log.date).getTime() : 0),
-          distance: Number.isFinite(dist) ? dist : 0,
-          duration: Number.isFinite(dur) ? dur : 0,
-          pace: (Number.isFinite(dist) && dist > 0 && Number.isFinite(dur) && dur > 0)
-            ? Math.round((dur / dist) * 100) / 100
-            : 0,
-          effort: log.effort || "",
-          notes: log.notes || ""
-        });
-        return;
-      }
-
-      function processEntry(entryRaw, parentDocId, inheritedMeta = {}) {
-        const rawName = entryRaw.exerciseName || entryRaw.name || entryRaw.exerciseId || entryRaw.id;
-        if (!rawName) return;
-
-        const date = entryRaw.date || inheritedMeta.date || (entryRaw.timestamp ? new Date(entryRaw.timestamp).toISOString().slice(0, 10) : "");
-        const timestamp = entryRaw.timestamp || inheritedMeta.timestamp || (date ? new Date(date).getTime() : Date.now());
-
-        let setsArray = [];
-        let totalSets = 0;
-        let totalReps = 0;
-        let maxWeight = 0;
-
-        if (Array.isArray(entryRaw.sets)) {
-          totalSets = entryRaw.sets.length;
-          setsArray = entryRaw.sets.map(s => {
-            const r = Number(s.reps) || 0;
-            const wRaw = s.weight;
-            const wNum = Number(wRaw);
-            const w = (!Number.isNaN(wNum) && wNum > 0 && wRaw !== null && wRaw !== "") ? wNum : 0;
-            return {
-              reps: r,
-              weight: w,
-              rpe: s.rpe != null ? s.rpe : (entryRaw.rpe != null ? entryRaw.rpe : inheritedMeta.rpe)
-            };
-          });
-          totalReps = setsArray.reduce((acc, s) => acc + s.reps, 0);
-          maxWeight = setsArray.length ? Math.max(0, ...setsArray.map(s => s.weight)) : 0;
-        } else {
-          totalSets = Math.max(1, Number(entryRaw.sets) || 1);
-          const reps = Number(entryRaw.reps) || 0;
-          const wRaw = entryRaw.weight != null ? entryRaw.weight : inheritedMeta.weight;
-          const wNum = Number(wRaw);
-          const w = (!Number.isNaN(wNum) && wNum > 0 && wRaw !== null && wRaw !== "") ? wNum : 0;
-          maxWeight = w;
-          totalReps = totalSets * reps;
-          for (let i = 0; i < totalSets; i++) {
-            setsArray.push({
-              reps,
-              weight: maxWeight,
-              rpe: entryRaw.rpe != null ? entryRaw.rpe : inheritedMeta.rpe
-            });
-          }
-        }
-
-        const isBodyweight = maxWeight === 0;
-        const volume = calcTonnage(setsArray, isBodyweight);
-        const norm = normalizeExerciseName(rawName);
-        const canonicalId = entryRaw.exerciseId || normToActiveExId.get(norm) || null;
-        const activeEx = canonicalId ? idToActiveEx.get(canonicalId) : null;
-        const canonicalKey = canonicalId ? `ex:${canonicalId}` : `name:${norm || formatExerciseDisplayName(rawName).toLowerCase()}`;
-        const canonicalName = activeEx?.name || formatExerciseDisplayName(rawName);
-
-        flatLogs.push({
-          id: entryRaw.id || parentDocId,
-          parentId: parentDocId,
-          type: entryRaw.type || inheritedMeta.type || "exercise",
-          sessionId: entryRaw.sessionId || inheritedMeta.sessionId,
-          exerciseId: canonicalId || entryRaw.exerciseId,
-          canonicalKey,
-          canonicalName,
-          exerciseName: rawName,
-          date,
-          timestamp,
-          sets: setsArray,
-          totalSets,
-          totalReps,
-          maxWeight,
-          isBodyweight,
-          volume,
-          notes: entryRaw.notes || entryRaw.note || inheritedMeta.notes || "",
-          rpe: entryRaw.rpe != null ? entryRaw.rpe : inheritedMeta.rpe,
-          feeling: entryRaw.feeling || inheritedMeta.feeling
-        });
-      }
-
-      if (Array.isArray(log.exercises) && log.exercises.length > 0) {
-        log.exercises.forEach(ex => {
-          processEntry(ex, log.id, {
-            date: log.date,
-            timestamp: log.timestamp,
-            sessionId: log.sessionId,
-            notes: log.notes || log.note || "",
-            rpe: log.rpe,
-            feeling: log.feeling,
-            weight: log.weight
-          });
-        });
-      } else {
-        processEntry(log, log.id);
-      }
-    });
-
-    // 2. Group by canonical exerciseId (with normalizedName fallback) + include run logs
-    const groupMap = new Map();
-    flatLogs.forEach(entry => {
-      if (!groupMap.has(entry.canonicalKey)) {
-        groupMap.set(entry.canonicalKey, {
-          key: entry.canonicalKey,
-          canonicalName: entry.canonicalName,
-          type: "exercise",
-          entries: []
-        });
-      }
-      groupMap.get(entry.canonicalKey).entries.push(entry);
-    });
-    runLogs.forEach(entry => {
-      if (!groupMap.has(entry.canonicalKey)) {
-        groupMap.set(entry.canonicalKey, {
-          key: entry.canonicalKey,
-          canonicalName: entry.canonicalName,
-          type: "run",
-          entries: []
-        });
-      }
-      groupMap.get(entry.canonicalKey).entries.push(entry);
-    });
-
-    const exerciseGroups = Array.from(groupMap.values()).sort((a, b) => a.canonicalName.localeCompare(b.canonicalName));
+    const exerciseGroups = (typeof HG_PHYSIO_ENGINE !== "undefined" && typeof HG_PHYSIO_ENGINE.groupProgressLogsByExercise === "function")
+      ? HG_PHYSIO_ENGINE.groupProgressLogsByExercise(logsList, data?.sessions).map(group => ({
+          ...group,
+          canonicalName: group.type === "exercise" ? formatExerciseDisplayName(group.canonicalName) : group.canonicalName
+        }))
+      : [];
+    const groupMap = new Map(exerciseGroups.map(g => [g.key, g]));
 
     // Determine the most recently logged item to default to
     let mostRecentKey = "";
-    const allDatedEntries = [...flatLogs, ...runLogs];
-    if (allDatedEntries.length > 0) {
-      const sortedByRecency = [...allDatedEntries].sort((a, b) => (b.date || "").localeCompare(a.date || "") || (b.timestamp || 0) - (a.timestamp || 0));
-      if (sortedByRecency[0]) {
-        mostRecentKey = sortedByRecency[0].canonicalKey;
-      }
-    }
+    let latestSort = { date: "", ts: -1 };
+    exerciseGroups.forEach(group => {
+      group.entries.forEach(entry => {
+        const d = entry.date || "";
+        const ts = entry.timestamp || 0;
+        if (d > latestSort.date || (d === latestSort.date && ts > latestSort.ts)) {
+          latestSort = { date: d, ts };
+          mostRecentKey = group.key;
+        }
+      });
+    });
 
     const [selectedExercise, setSelectedExercise] = useState("");
 
@@ -5225,8 +5067,8 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
       if (entry.effort) sess.effort = entry.effort;
       if (isRunGroup) {
         sess.runEntries.push(entry);
-      } else {
-        sess.sets.push(...entry.sets);
+      } else if (Array.isArray(entry.setsList)) {
+        sess.sets.push(...entry.setsList);
       }
     });
 
@@ -6190,29 +6032,14 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         setActiveSessionId(updatedSession.id);
       }
       updateData(personId, cur => {
-        let dayChanged = false;
-        const nextSessions = (cur.sessions || []).map(s => {
-          if (s.id !== updatedSession?.id && s.id !== activeSession?.id) return s;
-          if (s.day !== updatedSession.day) dayChanged = true;
-          return updatedSession;
-        });
         const now = Date.now();
-        let nextOverrides = cur.weekOverrides && typeof cur.weekOverrides === "object" ? cur.weekOverrides : {};
-        if (dayChanged && updatedSession?.id) {
-          const cleaned = {};
-          Object.keys(nextOverrides).forEach(wk => {
-            const wkObj = nextOverrides[wk];
-            if (!wkObj || typeof wkObj !== "object") return;
-            const rest = { ...wkObj };
-            delete rest[updatedSession.id];
-            if (Object.keys(rest).length > 0) cleaned[wk] = rest;
-          });
-          nextOverrides = cleaned;
-        }
+        const applied = (typeof HG_PHYSIO_ENGINE !== "undefined" && typeof HG_PHYSIO_ENGINE.applyPlanSessionUpdate === "function")
+          ? HG_PHYSIO_ENGINE.applyPlanSessionUpdate(cur, updatedSession, activeSession?.id, now)
+          : { sessions: (cur.sessions || []).map(s => (s.id === updatedSession?.id || s.id === activeSession?.id) ? updatedSession : s), weekOverrides: cur.weekOverrides || {} };
         return {
           ...cur,
-          sessions: sortSessionsByDay(nextSessions),
-          weekOverrides: nextOverrides,
+          sessions: sortSessionsByDay(applied.sessions),
+          weekOverrides: applied.weekOverrides,
           weekOverridesUpdatedAt: now,
           programUpdatedAt: now,
           updatedAt: now

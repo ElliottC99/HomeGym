@@ -1042,7 +1042,7 @@ test("U34: computeSessionTonnage sums true per-set weight * reps rather than tot
   assert.equal(HG_PHYSIO_ENGINE.computeSessionTonnage(bwSets, true), 22);
 });
 
-test("U35: resolveExerciseHistory resolves cross-session flat and nested logs with Last-3 and All-time PR", () => {
+test("U35: resolveExerciseHistory resolves cross-session flat and nested logs with Last-3, docIds, tonnage, and All-time PR", () => {
   const profileData = {
     logs: [
       { id: "l1", type: "exercise", sessionId: "day1", exerciseId: "ex_squat", exerciseName: "Goblet Squat", date: "2026-11-01", weight: 20, sets: 3, reps: 10 },
@@ -1057,11 +1057,32 @@ test("U35: resolveExerciseHistory resolves cross-session flat and nested logs wi
   assert.equal(res.recentSessions.length, 3);
   assert.deepEqual(res.recentSessions.map(s => s.date), ["2026-12-01", "2026-11-20", "2026-11-10"]);
   assert.equal(res.latest.date, "2026-12-01");
+
+  // Nested-set log l3 (2026-11-20) must preserve per-set weights, reps, tonnage, e1RM, and docIds
+  const nestedSess = res.recentSessions[1];
+  assert.deepEqual(nestedSess.sets, [{ weight: 22.5, reps: 10 }, { weight: 27.5, reps: 8 }]);
+  assert.equal(nestedSess.totalReps, 18);
+  assert.equal(nestedSess.volume, 445);
+  assert.equal(nestedSess.max1RM, 34.1);
+  assert.equal(nestedSess.representative.reps, 10);
+  assert.deepEqual(nestedSess.docIds, ["l3"]);
+
   assert.equal(res.allTimePr.maxWeight, 27.5);
   assert.equal(res.allTimePr.date, "2026-11-20");
+
+  // Bodyweight PR progression + Brzycki >= 37 guard
+  const bwRes = HG_PHYSIO_ENGINE.resolveExerciseHistory({
+    logs: [
+      { id: "b1", type: "exercise", exerciseId: "ex_plank", exerciseName: "Plank", date: "2026-11-01", weight: null, sets: 3, reps: 30 },
+      { id: "b2", type: "exercise", exerciseId: "ex_plank", exerciseName: "Plank", date: "2026-11-15", weight: 0, sets: 3, reps: 45 }
+    ]
+  }, { id: "ex_plank", name: "Plank" });
+  assert.equal(bwRes.allTimePr.maxReps, 45);
+  assert.equal(bwRes.allTimePr.date, "2026-11-15");
+  assert.equal(HG_PHYSIO_ENGINE.calculateBrzycki1RM(50, 40), 50);
 });
 
-test("U36: groupProgressLogsByExercise keeps renamed exercises under canonical exerciseId and includes runs", () => {
+test("U36: groupProgressLogsByExercise keeps renamed exercises under canonical exerciseId, maps ID-less legacy logs, and includes runs", () => {
   const sessions = [
     {
       id: "s1",
@@ -1072,19 +1093,64 @@ test("U36: groupProgressLogsByExercise keeps renamed exercises under canonical e
   ];
   const logs = [
     { id: "a1", type: "exercise", exerciseId: "ex_rdl", exerciseName: "Barbell RDL", date: "2026-11-05", weight: 60, sets: 3, reps: 8 },
-    { id: "a2", type: "exercise", exerciseId: "ex_rdl", exerciseName: "Romanian Deadlift (Barbell)", date: "2026-11-19", weight: 65, sets: 3, reps: 8 },
-    { id: "r1", type: "run", sessionId: "s_run", exerciseName: "5km Tempo Run", date: "2026-11-21", distance: 5, duration: 25, effort: "moderate" }
+    { id: "a2", type: "exercise", exerciseName: "Romanian Deadlift (Barbell)", date: "2026-11-19", sets: [{ weight: 60, reps: 8 }, { weight: 65, reps: 8 }] },
+    { id: "r1", type: "run", sessionId: "s_run", exerciseName: "5km Tempo Run", date: "2026-11-21", distance: 5, duration: 25, effort: "moderate" },
+    { id: "r2", type: "run", sessionId: "s_run", exerciseName: "5km Tempo Run", date: "2026-11-28", distance: 0, duration: 0 }
   ];
   const groups = HG_PHYSIO_ENGINE.groupProgressLogsByExercise(logs, sessions);
   const rdlGroup = groups.find(g => g.canonicalId === "ex_rdl");
   assert.ok(rdlGroup);
   assert.equal(rdlGroup.canonicalName, "Romanian Deadlift (Barbell)");
   assert.equal(rdlGroup.entries.length, 2);
+  assert.deepEqual(rdlGroup.entries[1].setsList.map(s => ({ weight: s.weight, reps: s.reps })), [
+    { weight: 60, reps: 8 },
+    { weight: 65, reps: 8 }
+  ]);
 
   const runGroup = groups.find(g => g.type === "run");
   assert.ok(runGroup);
   assert.equal(runGroup.canonicalName, "5km Tempo Run");
   assert.equal(runGroup.entries[0].paceMinPerKm, 5);
+  assert.equal(runGroup.entries[1].pace, 0);
+  assert.equal(runGroup.entries[1].paceMinPerKm, null);
+});
+
+test("U37: applyPlanSessionUpdate preserves same-week overrides on non-day edits and prunes only edited session on day change", () => {
+  const cur = {
+    sessions: [
+      { id: "s_lower", name: "Lower", day: "Mon" },
+      { id: "s_upper", name: "Upper", day: "Tue" }
+    ],
+    weekOverrides: {
+      "2026-12-14": { s_lower: "Wed", s_upper: "Thu" }
+    }
+  };
+  const sameDayRes = HG_PHYSIO_ENGINE.applyPlanSessionUpdate(cur, { id: "s_lower", name: "Lower Edited", day: "Mon" }, "s_lower", 1000);
+  assert.equal(sameDayRes.dayChanged, false);
+  assert.deepEqual(sameDayRes.weekOverrides, { "2026-12-14": { s_lower: "Wed", s_upper: "Thu" } });
+
+  const dayChangedRes = HG_PHYSIO_ENGINE.applyPlanSessionUpdate(cur, { id: "s_lower", name: "Lower", day: "Fri" }, "s_lower", 2000);
+  assert.equal(dayChangedRes.dayChanged, true);
+  assert.deepEqual(dayChangedRes.weekOverrides, { "2026-12-14": { s_upper: "Thu" } });
+});
+
+test("U38: filterHistoryLogs supports searchQuery across activeName/notes/date and typeFilter", () => {
+  const logs = [
+    { id: "1", type: "exercise", exerciseId: "ex_1", exerciseName: "Old Name", date: "2026-12-01", notes: "felt strong" },
+    { id: "2", type: "run", sessionId: "run", exerciseName: "5km Run", date: "2026-12-02", notes: "easy pace" },
+    { id: "3", type: "exercise", exerciseId: "ex_2", exerciseName: "Bench", date: "2026-12-03", notes: "" }
+  ];
+  assert.equal(HG_PHYSIO_ENGINE.filterHistoryLogs(logs, { typeFilter: "run" }).length, 1);
+  assert.equal(HG_PHYSIO_ENGINE.filterHistoryLogs(logs, { typeFilter: "exercise" }).length, 2);
+  assert.equal(HG_PHYSIO_ENGINE.filterHistoryLogs(logs, { typeFilter: "pr", isPrFn: (_, id) => id === "ex_2" }).length, 1);
+  assert.deepEqual(
+    HG_PHYSIO_ENGINE.filterHistoryLogs(logs, {
+      searchQuery: "canonical squat",
+      resolveActiveName: l => l.exerciseId === "ex_1" ? "Canonical Squat" : ""
+    }).map(l => l.id),
+    ["1"]
+  );
+  assert.deepEqual(HG_PHYSIO_ENGINE.filterHistoryLogs(logs, { searchQuery: "2026-12-02" }).map(l => l.id), ["2"]);
 });
 
 

@@ -53,10 +53,22 @@ export const HG_PHYSIO_ENGINE = {
         let maxWeight = 0;
         let setsCount = 1;
         let repsDesc = "";
+        let setsArray = null;
 
         if (Array.isArray(item.sets) && item.sets.length > 0) {
           setsCount = item.sets.length;
-          const weights = item.sets.map(s => Number(s?.weight)).filter(w => !isNaN(w) && w > 0);
+          setsArray = item.sets.map(s => {
+            const rNum = Number(s?.reps);
+            const wNum = Number(s?.weight);
+            const w = (!Number.isNaN(wNum) && wNum > 0 && s?.weight !== null && s?.weight !== "") ? wNum : 0;
+            const r = (!Number.isNaN(rNum) && rNum > 0) ? rNum : 0;
+            return {
+              weight: w,
+              reps: r,
+              rpe: s?.rpe != null ? s.rpe : (item.rpe ?? null)
+            };
+          });
+          const weights = setsArray.map(s => s.weight).filter(w => w > 0);
           if (weights.length > 0) maxWeight = Math.max(...weights);
           const reps = item.sets.map(s => s?.reps).filter(r => r != null);
           repsDesc = reps.join(", ");
@@ -72,22 +84,28 @@ export const HG_PHYSIO_ENGINE = {
           if (!isNaN(w) && w > 0) maxWeight = w;
         }
 
-        return { setsCount, repsDesc, maxWeight };
+        return { setsCount, repsDesc, maxWeight, setsArray };
       }
+
+      const parentSourceId = entry.id != null ? String(entry.id) : null;
 
       // Check for legacy session-level logs containing an exercises array
       if (Array.isArray(entry.exercises) && entry.exercises.length > 0) {
         entry.exercises.forEach(subEx => {
           if (!subEx) return;
-          const { setsCount, repsDesc, maxWeight } = extractSetsAndWeight(subEx);
+          const { setsCount, repsDesc, maxWeight, setsArray } = extractSetsAndWeight(subEx);
+          const explicitId = subEx.exerciseId || subEx.liftId || "";
           flat.push({
             id: subEx.id || entry.id,
+            sourceId: parentSourceId || (subEx.id != null ? String(subEx.id) : null),
             date,
             timestamp,
-            exerciseId: subEx.exerciseId || subEx.liftId || subEx.id || "",
+            exerciseId: explicitId || subEx.id || "",
+            hasExplicitExerciseId: Boolean(explicitId),
             exerciseName: subEx.exerciseName || subEx.name || "",
             weight: maxWeight > 0 ? maxWeight : (subEx.weight != null ? Number(subEx.weight) : null),
             sets: setsCount,
+            setsArray,
             reps: repsDesc || (subEx.reps != null ? String(subEx.reps) : ""),
             rpe: subEx.rpe != null ? subEx.rpe : entry.rpe,
             feeling: subEx.feeling || entry.feeling,
@@ -96,15 +114,19 @@ export const HG_PHYSIO_ENGINE = {
         });
       } else {
         // Flat exercise log
-        const { setsCount, repsDesc, maxWeight } = extractSetsAndWeight(entry);
+        const { setsCount, repsDesc, maxWeight, setsArray } = extractSetsAndWeight(entry);
+        const explicitId = entry.exerciseId || entry.liftId || "";
         flat.push({
           id: entry.id,
+          sourceId: parentSourceId,
           date,
           timestamp,
-          exerciseId: entry.exerciseId || entry.liftId || entry.id || "",
+          exerciseId: explicitId || entry.id || "",
+          hasExplicitExerciseId: Boolean(explicitId),
           exerciseName: entry.exerciseName || entry.name || "",
           weight: maxWeight > 0 ? maxWeight : (entry.weight != null ? Number(entry.weight) : null),
           sets: setsCount,
+          setsArray,
           reps: repsDesc || (entry.reps != null ? String(entry.reps) : ""),
           rpe: entry.rpe,
           feeling: entry.feeling,
@@ -1231,6 +1253,15 @@ export const HG_PHYSIO_ENGINE = {
     };
   },
 
+  calculateBrzycki1RM(weight, reps) {
+    const w = Number(weight) || 0;
+    const r = Number(reps) || 0;
+    if (w <= 0 || r <= 0) return 0;
+    if (r === 1) return Math.round(w * 10) / 10;
+    if (r >= 37) return Math.round(w * 10) / 10;
+    return Math.round(w * (36 / (37 - r)) * 10) / 10;
+  },
+
   /**
    * Compute true session tonnage from individual sets:
    * - Weighted: sum(set.weight * set.reps) across sets with positive weight & reps
@@ -1264,7 +1295,8 @@ export const HG_PHYSIO_ENGINE = {
     const targetId = exercise?.id || "";
     const targetName = exercise?.name || "";
     const flat = this.flattenAllLogs(rawLogs).filter(entry => {
-      if (excludeId && String(entry.sourceId || entry.id) === excludeId) return false;
+      const entryDocId = entry.sourceId || (entry.id != null ? String(entry.id) : null);
+      if (excludeId && entryDocId === excludeId) return false;
       return this.matchesExercise(entry, targetId, targetName);
     });
 
@@ -1283,24 +1315,25 @@ export const HG_PHYSIO_ENGINE = {
         });
       }
       const bucket = byDate.get(date);
-      if (entry.sourceId != null) bucket.docIds.add(String(entry.sourceId));
-      const setCount = entry.isExplicitSet ? 1 : Math.max(1, Number(entry.sets) || 1);
-      const weightVal = entry.weight != null && Number.isFinite(Number(entry.weight)) ? Number(entry.weight) : 0;
-      const repsVal = Number.isFinite(Number(entry.reps)) ? Number(entry.reps) : 0;
-      for (let i = 0; i < setCount; i++) {
-        bucket.sets.push({ weight: weightVal, reps: repsVal });
+      const docId = entry.sourceId || (entry.id != null ? String(entry.id) : null);
+      if (docId) bucket.docIds.add(docId);
+
+      if (Array.isArray(entry.setsArray) && entry.setsArray.length > 0) {
+        entry.setsArray.forEach(s => {
+          bucket.sets.push({ weight: Number(s.weight) || 0, reps: Number(s.reps) || 0 });
+        });
+      } else {
+        const setCount = Math.max(1, Number(entry.sets) || 1);
+        const weightVal = entry.weight != null && Number.isFinite(Number(entry.weight)) ? Number(entry.weight) : 0;
+        const repsVal = Number.isFinite(Number(entry.reps)) ? Number(entry.reps) : 0;
+        for (let i = 0; i < setCount; i++) {
+          bucket.sets.push({ weight: weightVal, reps: repsVal });
+        }
       }
       if (!bucket.feeling && entry.feeling) bucket.feeling = entry.feeling;
       if (bucket.rpe == null && entry.rpe != null) bucket.rpe = entry.rpe;
       if (entry.notes && !bucket.notes.includes(entry.notes)) bucket.notes.push(entry.notes);
     });
-
-    const calc1RM = (w, r) => {
-      if (!(w > 0) || !(r > 0)) return 0;
-      if (r === 1) return Math.round(w * 10) / 10;
-      const capped = Math.min(r, 36);
-      return Math.round((w * (36 / (37 - capped))) * 10) / 10;
-    };
 
     const sessions = Array.from(byDate.values())
       .sort((a, b) => b.date.localeCompare(a.date))
@@ -1310,7 +1343,7 @@ export const HG_PHYSIO_ENGINE = {
         const maxWeight = sess.sets.length ? Math.max(0, ...sess.sets.map(s => s.weight)) : 0;
         const isBodyweight = maxWeight === 0;
         const volume = this.computeSessionTonnage(sess.sets, isBodyweight);
-        const max1RM = sess.sets.length ? Math.max(0, ...sess.sets.map(s => calc1RM(s.weight, s.reps))) : 0;
+        const max1RM = sess.sets.length ? Math.max(0, ...sess.sets.map(s => this.calculateBrzycki1RM(s.weight, s.reps))) : 0;
         const firstSet = sess.sets[0] || { weight: 0, reps: 0 };
         return {
           date: sess.date,
@@ -1339,19 +1372,20 @@ export const HG_PHYSIO_ENGINE = {
 
     let allTimePr = null;
     sessions.forEach(sess => {
+      const sessMaxReps = sess.sets.length ? Math.max(0, ...sess.sets.map(s => s.reps)) : 0;
       if (!allTimePr) {
         allTimePr = {
           maxWeight: sess.maxWeight,
           max1RM: sess.max1RM,
-          maxReps: sess.sets.length ? Math.max(0, ...sess.sets.map(s => s.reps)) : 0,
+          maxReps: sessMaxReps,
           date: sess.date
         };
         return;
       }
-      const sessMaxReps = sess.sets.length ? Math.max(0, ...sess.sets.map(s => s.reps)) : 0;
       if (sess.maxWeight > allTimePr.maxWeight || (sess.maxWeight === allTimePr.maxWeight && sess.max1RM > allTimePr.max1RM)) {
         allTimePr.maxWeight = sess.maxWeight;
         allTimePr.max1RM = sess.max1RM;
+        allTimePr.maxReps = Math.max(allTimePr.maxReps, sessMaxReps);
         allTimePr.date = sess.date;
       } else if (sess.maxWeight === 0 && allTimePr.maxWeight === 0 && sessMaxReps > allTimePr.maxReps) {
         allTimePr.maxReps = sessMaxReps;
@@ -1398,11 +1432,26 @@ export const HG_PHYSIO_ENGINE = {
     // 1. Strength logs via flattenAllLogs
     const flatStrength = this.flattenAllLogs(rawLogs);
     flatStrength.forEach(entry => {
-      const norm = entry.normalizedName || this.normalizeName(entry.exerciseName);
-      const canonicalId = entry.exerciseId || normToExerciseId.get(norm) || null;
+      const norm = this.normalizeName(entry.exerciseName);
+      const explicitId = entry.hasExplicitExerciseId ? entry.exerciseId : null;
+      const canonicalId = explicitId || normToExerciseId.get(norm) || null;
       const key = canonicalId ? `ex:${canonicalId}` : `name:${norm || "unknown"}`;
       const activeExercise = canonicalId ? idToExercise.get(canonicalId) : null;
       const canonicalName = activeExercise?.name || entry.exerciseName || "Exercise";
+
+      let setsList;
+      if (Array.isArray(entry.setsArray) && entry.setsArray.length > 0) {
+        setsList = entry.setsArray.map(s => ({
+          weight: Number(s.weight) || 0,
+          reps: Number(s.reps) || 0,
+          rpe: s.rpe != null ? s.rpe : entry.rpe
+        }));
+      } else {
+        const setCount = Math.max(1, Number(entry.sets) || 1);
+        const w = entry.weight != null && Number.isFinite(Number(entry.weight)) ? Number(entry.weight) : 0;
+        const r = Number.isFinite(Number(entry.reps)) ? Number(entry.reps) : 0;
+        setsList = Array.from({ length: setCount }, () => ({ weight: w, reps: r, rpe: entry.rpe }));
+      }
 
       if (!groups.has(key)) {
         groups.set(key, {
@@ -1413,7 +1462,11 @@ export const HG_PHYSIO_ENGINE = {
           entries: []
         });
       }
-      groups.get(key).entries.push(entry);
+      groups.get(key).entries.push({
+        ...entry,
+        parentId: entry.sourceId || (entry.id != null ? String(entry.id) : null),
+        setsList
+      });
     });
 
     // 2. Run logs
@@ -1427,7 +1480,7 @@ export const HG_PHYSIO_ENGINE = {
       const dur = Number(log.duration);
       const pace = (Number.isFinite(dist) && dist > 0 && Number.isFinite(dur) && dur > 0)
         ? Math.round((dur / dist) * 100) / 100
-        : null;
+        : 0;
 
       if (!groups.has(key)) {
         groups.set(key, {
@@ -1439,17 +1492,75 @@ export const HG_PHYSIO_ENGINE = {
         });
       }
       groups.get(key).entries.push({
+        id: log.id,
+        parentId: log.id != null ? String(log.id) : null,
         sourceId: log.id != null ? String(log.id) : `${log.date}-run`,
         date: log.date,
-        distance: Number.isFinite(dist) ? dist : 0,
-        duration: Number.isFinite(dur) ? dur : 0,
-        paceMinPerKm: pace,
+        timestamp: log.timestamp || (log.date ? new Date(log.date).getTime() : 0),
+        distance: Number.isFinite(dist) && dist > 0 ? dist : 0,
+        duration: Number.isFinite(dur) && dur > 0 ? dur : 0,
+        pace,
+        paceMinPerKm: pace > 0 ? pace : null,
         effort: log.effort || "",
         notes: log.notes || ""
       });
     });
 
     return Array.from(groups.values()).sort((a, b) => a.canonicalName.localeCompare(b.canonicalName));
+  },
+
+  /**
+   * Apply a PlanView session update while preserving same-week weekOverrides
+   * unless the edited session's permanent day changed (in which case only that
+   * session's override is pruned).
+   */
+  applyPlanSessionUpdate(cur, updatedSession, activeSessionId, now = Date.now()) {
+    let dayChanged = false;
+    const nextSessions = (cur?.sessions || []).map(s => {
+      if (s.id !== updatedSession?.id && s.id !== activeSessionId) return s;
+      if (s.day !== updatedSession.day) dayChanged = true;
+      return updatedSession;
+    });
+    let nextOverrides = cur?.weekOverrides && typeof cur.weekOverrides === "object" ? cur.weekOverrides : {};
+    if (dayChanged && updatedSession?.id) {
+      const cleaned = {};
+      Object.keys(nextOverrides).forEach(wk => {
+        const wkObj = nextOverrides[wk];
+        if (!wkObj || typeof wkObj !== "object") return;
+        const rest = { ...wkObj };
+        delete rest[updatedSession.id];
+        if (Object.keys(rest).length > 0) cleaned[wk] = rest;
+      });
+      nextOverrides = cleaned;
+    }
+    return {
+      sessions: nextSessions,
+      weekOverrides: nextOverrides,
+      dayChanged,
+      now
+    };
+  },
+
+  /**
+   * Filter and sort HistoryView logs by typeFilter ("all" | "exercise" | "run" | "pr")
+   * and case-insensitive searchQuery across exerciseName, activeName, notes, and date.
+   */
+  filterHistoryLogs(logsList, { searchQuery = "", typeFilter = "all", resolveActiveName = null, isPrFn = null } = {}) {
+    const list = Array.isArray(logsList) ? logsList : [];
+    const sortedAll = [...list].sort((a, b) => (b.date || "").localeCompare(a.date || "") || String(b.id).localeCompare(String(a.id)));
+    const q = String(searchQuery || "").trim().toLowerCase();
+    return sortedAll.filter(log => {
+      if (!log) return false;
+      if (typeFilter === "exercise" && log.type === "run") return false;
+      if (typeFilter === "run" && log.type !== "run") return false;
+      if (typeFilter === "pr" && !(log.type === "exercise" && typeof isPrFn === "function" && isPrFn(list, log.exerciseId, log))) return false;
+      if (q) {
+        const activeName = typeof resolveActiveName === "function" ? resolveActiveName(log) : "";
+        const haystack = [log.exerciseName, activeName, log.notes, log.date].filter(Boolean).join(" ").toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      return true;
+    });
   }
 };
 
