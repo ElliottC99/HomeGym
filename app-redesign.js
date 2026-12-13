@@ -18,23 +18,6 @@
         return { ...res, isDeload: false };
       };
     }
-    if (typeof I.ue === "function") {
-      const origUe = I.ue;
-      I.ue = function (data, session, monday) {
-        if (!session) return null;
-        const today = I.W ? I.W() : "";
-        const todayDay = I.De ? I.De(today) : "";
-        const todayMonday = I.j ? I.j(today) : "";
-        // If session belongs on today according to the active routine, prevent ghost overrides from hiding it
-        if (monday === todayMonday && session.day === todayDay) {
-          const override = data?.weekOverrides?.[monday]?.[session.id];
-          if (override && override !== session.day) {
-            return session.day;
-          }
-        }
-        return origUe(data, session, monday);
-      };
-    }
   }
 
   const h = React.createElement;
@@ -5918,7 +5901,10 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
 
   // HIG Plan View Component
   function PlanView({ personId, data, store, meta, updateData, showToast, onOpenDiagnostics }) {
-    const [activeSessionIdx, setActiveSessionIdx] = useState(0);
+    const [activeSessionId, setActiveSessionId] = useState(() => {
+      const initialSessions = sortSessionsByDay(Array.isArray(data.sessions) ? data.sessions : []);
+      return initialSessions[0]?.id || null;
+    });
     const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
     const [rowMenuId, setRowMenuId] = useState(null);
     const [dragIndex, setDragIndex] = useState(null);
@@ -5937,7 +5923,7 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
     const fileInputRef = useRef(null);
 
     const sessions = sortSessionsByDay(Array.isArray(data.sessions) ? data.sessions : []);
-    const activeSession = sessions[activeSessionIdx] || sessions[0] || null;
+    const activeSession = sessions.find(s => s.id === activeSessionId) || sessions[0] || null;
     const exercises = (useMemo || React.useMemo)(() => extractSessionExercises(activeSession), [activeSession]);
 
     const activeProgramName = data.programName || "Current Routine";
@@ -5970,15 +5956,34 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
 
     // Session updater helper
     function updateActiveSession(updatedSession) {
+      if (updatedSession?.id && updatedSession.id !== activeSessionId) {
+        setActiveSessionId(updatedSession.id);
+      }
       updateData(personId, cur => {
-        const nextSessions = (cur.sessions || []).map((s, idx) => {
-          if (idx !== activeSessionIdx && s.id !== activeSession?.id) return s;
+        let dayChanged = false;
+        const nextSessions = (cur.sessions || []).map(s => {
+          if (s.id !== updatedSession?.id && s.id !== activeSession?.id) return s;
+          if (s.day !== updatedSession.day) dayChanged = true;
           return updatedSession;
         });
         const now = Date.now();
+        let nextOverrides = cur.weekOverrides && typeof cur.weekOverrides === "object" ? cur.weekOverrides : {};
+        if (dayChanged && updatedSession?.id) {
+          const cleaned = {};
+          Object.keys(nextOverrides).forEach(wk => {
+            const wkObj = nextOverrides[wk];
+            if (!wkObj || typeof wkObj !== "object") return;
+            const rest = { ...wkObj };
+            delete rest[updatedSession.id];
+            if (Object.keys(rest).length > 0) cleaned[wk] = rest;
+          });
+          nextOverrides = cleaned;
+        }
         return {
           ...cur,
           sessions: sortSessionsByDay(nextSessions),
+          weekOverrides: nextOverrides,
+          weekOverridesUpdatedAt: now,
           programUpdatedAt: now,
           updatedAt: now
         };
@@ -6256,8 +6261,8 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
           h("button", {
             key: s.id || idx,
             type: "button",
-            className: "hg-session-tab " + (activeSessionIdx === idx ? "active" : ""),
-            onClick: () => setActiveSessionIdx(idx)
+            className: "hg-session-tab " + ((activeSession?.id && s.id === activeSession.id) ? "active" : ""),
+            onClick: () => setActiveSessionId(s.id)
           }, `${s.day || `Day ${idx + 1}`}: ${s.name}`)
         )
       ),

@@ -1006,4 +1006,28 @@ test("U32: inferEquipmentType and inferDefaultWeightMode handle seed exercises a
   assert.equal(HG_PHYSIO_ENGINE.inferDefaultWeightMode("Barbell", "Barbell RDL"), "total");
 });
 
+test("U33: sanitizeWeekOverrides preserves same-week overrides across PlanView exercise edits and prunes natural-day matches", () => {
+  const sessions = [
+    { id: "e_lower", name: "Lower Body", day: "Mon", groups: [] },
+    { id: "e_upper", name: "Upper Body", day: "Tue", groups: [] }
+  ];
+  const weekOverrides = {
+    "2026-12-07": { e_lower: "Wed" },
+    "2026-12-14": { e_lower: "Wed", e_upper: "Thu" }
+  };
+
+  // PlanView exercise edit bumps both programUpdatedAt and weekOverridesUpdatedAt to same timestamp
+  const editTs = 1765640000000;
+  const kept = HG_PHYSIO_ENGINE.sanitizeWeekOverrides(weekOverrides, sessions, "2026-12-14", editTs, editTs);
+  assert.deepEqual(kept, { "2026-12-14": { e_lower: "Wed", e_upper: "Thu" } });
+
+  // If e_lower permanent day changes to Wed, its override becomes a no-op and is pruned while e_upper remains
+  const updatedSessions = [
+    { id: "e_lower", name: "Lower Body", day: "Wed", groups: [] },
+    { id: "e_upper", name: "Upper Body", day: "Tue", groups: [] }
+  ];
+  const pruned = HG_PHYSIO_ENGINE.sanitizeWeekOverrides(weekOverrides, updatedSessions, "2026-12-14", editTs, editTs);
+  assert.deepEqual(pruned, { "2026-12-14": { e_upper: "Thu" } });
+});
+
 
