@@ -2775,43 +2775,11 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
     }
   }
 
-  function getAchievableIncrements(plates, isPerSide) {
-    const sortedPlates = [...new Set(plates.map(Number))].filter(p => p > 0).sort((a, b) => a - b);
-    if (sortedPlates.length === 0) return [1.5, 2.5, 5];
-
-    const jumps = new Set();
-    if (isPerSide) {
-      // Dumbbells per handle
-      for (const p of sortedPlates) {
-        jumps.add(p);
-        jumps.add(p * 2);
-      }
-      for (let i = 0; i < sortedPlates.length; i++) {
-        for (let j = i + 1; j < sortedPlates.length; j++) {
-          jumps.add(sortedPlates[i] + sortedPlates[j]);
-          jumps.add(sortedPlates[i] * 2 + sortedPlates[j] * 2);
-        }
-      }
-    } else {
-      // Barbells (pairs added to both sides)
-      for (const p of sortedPlates) {
-        jumps.add(p * 2);
-      }
-      for (let i = 0; i < sortedPlates.length; i++) {
-        for (let j = i + 1; j < sortedPlates.length; j++) {
-          jumps.add(sortedPlates[i] * 2 + sortedPlates[j] * 2);
-        }
-      }
-      for (const p of sortedPlates) {
-        jumps.add(p * 4);
-      }
-    }
-    return Array.from(jumps).sort((a, b) => a - b);
-  }
-
   function getPossibleWeightJumps(currentWeight, plates, isPerSide, count = 4) {
     const base = Number(currentWeight) || 0;
-    const increments = getAchievableIncrements(plates, isPerSide);
+    const increments = window.HG_PHYSIO_ENGINE?.getAchievableIncrements
+      ? window.HG_PHYSIO_ENGINE.getAchievableIncrements(plates, isPerSide)
+      : [1.5, 2.5, 5];
     const possible = increments.map(inc => ({
       increment: inc,
       totalWeight: Math.round((base + inc) * 100) / 100,
@@ -2822,86 +2790,18 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
 
   function getExerciseRecommendation({ exercise, data, weekInfo, personId }) {
     if (!exercise) return null;
-    
-    const plates = getAvailablePlates(data, personId);
-    const isPerSide = exercise.weightMode === "perSide";
-
-    const logs = findLogsForExercise(data?.logs || [], exercise).filter(l => l.weight != null && Number.isFinite(Number(l.weight)));
-    logs.sort((a, b) => b.date.localeCompare(a.date));
-    const previous = logs[0] || null;
-    const prev2 = logs[1] || null;
-
-    let recWeight = null;
-    let reason = "";
-    let overloadType = "maintain";
-    let weightDiff = 0;
-
-    if (previous) {
-      const prevW = Number(previous.weight);
-      const feel = previous.feeling || rpeToFeeling(previous.rpe);
-      const feel2 = prev2 ? (prev2.feeling || rpeToFeeling(prev2.rpe)) : null;
-
-      const isEasy = feel === "very_easy" || feel === "easy" || feel === "good_easy";
-      const isGood = feel === "good";
-      const prev2IsGoodOrBetter = prev2 && (feel2 === "good" || feel2 === "very_easy" || feel2 === "easy" || feel2 === "good_easy");
-
-      if (isEasy) {
-        // Immediate weight increase if rated Easy or Very Easy
-        overloadType = "increase";
-        const possibleJumps = getPossibleWeightJumps(prevW, plates, isPerSide, 4);
-        const smallestJump = possibleJumps[0];
-        recWeight = smallestJump ? smallestJump.totalWeight : prevW + (isPerSide ? 1.5 : 3.0);
-        weightDiff = Math.round((recWeight - prevW) * 10) / 10;
-        reason = `Progressive overload: +${weightDiff}kg increase (last session felt ${FEELING_LABELS[feel] || "Easy"})`;
-      } else if (isGood && prev2IsGoodOrBetter && Number(prev2.weight) >= prevW) {
-        // Increase weight after 2 consecutive 'Good' sessions
-        overloadType = "increase";
-        const possibleJumps = getPossibleWeightJumps(prevW, plates, isPerSide, 4);
-        const smallestJump = possibleJumps[0];
-        recWeight = smallestJump ? smallestJump.totalWeight : prevW + (isPerSide ? 1.5 : 3.0);
-        weightDiff = Math.round((recWeight - prevW) * 10) / 10;
-        reason = `Progressive overload: +${weightDiff}kg increase (rated 'Good' 2 sessions in a row at ${prevW}kg)`;
-      } else if (isGood) {
-        // First good session -> consolidate at current weight
-        recWeight = prevW;
-        reason = `Consolidating at ${prevW}kg (1 of 2 'Good' sessions completed before next weight increase)`;
-        overloadType = "maintain";
-      } else if (feel === "very_hard" || feel === "pain") {
-        recWeight = prevW;
-        reason = `Maintain ${prevW}kg — last session felt ${FEELING_LABELS[feel] || "very hard"}`;
-        overloadType = "maintain";
-      } else {
-        recWeight = prevW;
-        reason = `Maintain ${prevW}kg for current block`;
-        overloadType = "maintain";
-      }
-    } else {
-      if (exercise.startValue != null) {
-        recWeight = exercise.startValue;
-        reason = `Starting plan weight: ${exercise.startValue}kg`;
-        overloadType = "initial";
-      } else {
-        recWeight = null;
-        reason = exercise.startLabel || "Bodyweight / Band";
-        overloadType = "initial";
-      }
+    const equipmentConfig = getEquipmentConfig(data, personId);
+    const plates = equipmentConfig.plates;
+    const logs = findLogsForExercise(data?.logs || [], exercise);
+    if (window.HG_PHYSIO_ENGINE?.computeDoubleProgression) {
+      return window.HG_PHYSIO_ENGINE.computeDoubleProgression({
+        exercise,
+        logs,
+        plates,
+        equipmentConfig
+      });
     }
-
-    let possibleJumps = [];
-    if (recWeight != null && Number.isFinite(recWeight)) {
-      const baseW = previous ? Number(previous.weight) : recWeight;
-      possibleJumps = getPossibleWeightJumps(baseW, plates, isPerSide, 4);
-    }
-
-    return {
-      recommendedWeight: recWeight,
-      formattedWeight: recWeight != null ? I.z(recWeight, isPerSide) : (exercise.startLabel || "Bodyweight"),
-      reason,
-      overloadType,
-      previousWeight: previous?.weight ?? null,
-      possibleJumps,
-      plates,
-    };
+    return null;
   }
 
   function EquipmentSection({ personId, data, updateData, showToast }) {
@@ -3311,17 +3211,23 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
       recommendation?.recommendedWeight != null ? String(recommendation.recommendedWeight) :
       previous?.weight != null ? String(previous.weight) : "";
 
+    const initialReps = sameDay?.reps != null ? String(sameDay.reps) :
+      recommendation?.recommendedReps != null ? String(recommendation.recommendedReps) :
+      prescribed.reps;
+
     const [weight, setWeight] = useState(initialWeight);
     const [sets, setSets] = useState(sameDay?.sets != null ? String(sameDay.sets) : prescribed.sets);
-    const [reps, setReps] = useState(sameDay?.reps != null ? String(sameDay.reps) : prescribed.reps);
+    const [reps, setReps] = useState(initialReps);
     const [feeling, setFeeling] = useState(sameDay?.feeling || rpeToFeeling(sameDay?.rpe));
     const [notes, setNotes] = useState(sameDay?.notes || "");
 
     useEffect(() => {
-      if (!sameDay && recommendation?.recommendedWeight != null && (weight === "" || weight === undefined)) {
-        setWeight(String(recommendation.recommendedWeight));
-      }
-    }, [exercise.id, sameDay]);
+      setWeight(initialWeight);
+      setSets(sameDay?.sets != null ? String(sameDay.sets) : prescribed.sets);
+      setReps(initialReps);
+      setFeeling(sameDay?.feeling || rpeToFeeling(sameDay?.rpe));
+      setNotes(sameDay?.notes || "");
+    }, [exercise.id, sameDay, recommendation?.recommendedWeight, recommendation?.recommendedReps]);
 
     function save() {
       const finalSets = sets || prescribed.sets || "3";
@@ -3371,21 +3277,31 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         )
       ),
       exercise.note && h("div", { className: "hg-callout" }, exercise.note),
-      recommendation && recommendation.recommendedWeight != null && h("div", { className: "hg-recommendation-card" },
+      recommendation && (recommendation.recommendedWeight != null || recommendation.recommendedReps != null) && h("div", { className: "hg-recommendation-card" },
         h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10 } },
           h("div", null,
-            h("div", { className: "hg-rec-label" }, "RECOMMENDED WEIGHT (PROGRESSIVE OVERLOAD)"),
-            h("div", { className: "hg-rec-weight" }, recommendation.formattedWeight)
+            h("div", { className: "hg-rec-label" }, "RECOMMENDED TARGET (PROGRESSIVE OVERLOAD)"),
+            h("div", { className: "hg-rec-weight" },
+              recommendation.recommendedWeight != null
+                ? `${recommendation.formattedWeight}${recommendation.recommendedReps != null ? ` × ${recommendation.recommendedReps}${exercise.metric === "seconds" ? "s" : " reps"}` : ""}`
+                : `${recommendation.recommendedReps}${exercise.metric === "seconds" ? "s" : " reps"}`
+            )
           ),
-          h("button", {
+          recommendation.recommendedWeight != null && h("button", {
             type: "button",
             className: "hg-button primary",
             style: { minHeight: 36, padding: "6px 12px", fontSize: 13 },
-            onClick: () => setWeight(String(recommendation.recommendedWeight))
+            onClick: () => {
+              setWeight(String(recommendation.recommendedWeight));
+              if (recommendation.recommendedReps != null) setReps(String(recommendation.recommendedReps));
+            }
           }, "Use " + recommendation.formattedWeight)
         ),
         h("div", { className: "hg-rec-reason" }, recommendation.reason),
-        recommendation.possibleJumps && recommendation.possibleJumps.length > 0 && h("div", { className: "hg-rec-jumps" },
+        Array.isArray(recommendation.plateBreakdown) && recommendation.plateBreakdown.length > 0 && h("div", { className: "hg-rec-reason", style: { marginTop: 4, fontWeight: 600 } },
+          `${exercise.weightMode === "perSide" ? "Plates per handle" : "Plates per side"}: ${recommendation.plateBreakdown.map(p => `${p.count} × ${p.plate}kg`).join(" + ")}`
+        ),
+        recommendation.recommendedWeight != null && recommendation.possibleJumps && recommendation.possibleJumps.length > 0 && h("div", { className: "hg-rec-jumps" },
           h("span", { className: "hg-rec-jumps-title" }, `Possible increases with your ${recommendation.plates.join("kg, ")}kg plates:`),
           recommendation.possibleJumps.map(j =>
             h("button", {
@@ -5795,6 +5711,8 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
 
   // Exercise Edit Modal Sheet
   function ExerciseSheetModal({ exercise, isNew, onSave, onClose }) {
+    const initialEqType = exercise?.equipmentType || window.HG_PHYSIO_ENGINE?.inferEquipmentType?.(exercise) || "Barbell";
+    const initialWeightMode = exercise?.weightMode || window.HG_PHYSIO_ENGINE?.inferDefaultWeightMode?.(initialEqType, exercise?.name) || "total";
     const [name, setName] = useState(exercise?.name || "");
     const [setsReps, setSetsReps] = useState(exercise?.setsReps || "4 × 6");
     const [startValue, setStartValue] = useState(exercise?.startValue != null ? String(exercise.startValue) : "");
@@ -5803,7 +5721,8 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
       Array.isArray(exercise?.blocks) ? exercise.blocks.join(", ") : ""
     );
     const [supersetGroup, setSupersetGroup] = useState(exercise?.supersetGroup || "solo");
-    const [equipmentType, setEquipmentType] = useState(exercise?.equipmentType || "Barbell");
+    const [equipmentType, setEquipmentType] = useState(initialEqType);
+    const [weightMode, setWeightMode] = useState(initialWeightMode);
     const [restNote, setRestNote] = useState(exercise?.restNote || "90s");
     const [note, setNote] = useState(exercise?.note || "");
 
@@ -5838,6 +5757,7 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         blocks: parsedBlocks.length > 0 ? parsedBlocks : (exercise?.blocks || []),
         supersetGroup,
         equipmentType,
+        weightMode: equipmentType === "Bodyweight" ? "total" : weightMode,
         restNote: restNote.trim(),
         note: note.trim()
       });
@@ -5934,13 +5854,28 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
                 h("select", {
                   className: "hg-input",
                   value: equipmentType,
-                  onChange: e => setEquipmentType(e.target.value)
+                  onChange: e => {
+                    const nextEq = e.target.value;
+                    setEquipmentType(nextEq);
+                    const suggested = window.HG_PHYSIO_ENGINE?.inferDefaultWeightMode?.(nextEq, name) || "total";
+                    setWeightMode(suggested);
+                  }
                 },
                   h("option", { value: "Barbell" }, "Barbell"),
                   h("option", { value: "Dumbbell" }, "Dumbbell"),
                   h("option", { value: "Cable" }, "Cable"),
                   h("option", { value: "Machine" }, "Machine"),
                   h("option", { value: "Bodyweight" }, "Bodyweight")
+                )
+              ),
+              equipmentType !== "Bodyweight" && h(Field, { label: "Loading Mode" },
+                h("select", {
+                  className: "hg-input",
+                  value: weightMode,
+                  onChange: e => setWeightMode(e.target.value)
+                },
+                  h("option", { value: "total" }, "Total Weight"),
+                  h("option", { value: "perSide" }, "Per Hand / Side")
                 )
               ),
               h(Field, { label: "Rest Interval" },
@@ -6549,6 +6484,7 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
 
       // HIG Modals & Alerts
       editingExercise && h(ExerciseSheetModal, {
+        key: editingExercise.id || (isNewExercise ? "new" : "edit"),
         exercise: editingExercise,
         isNew: isNewExercise,
         onSave: handleSaveExercise,

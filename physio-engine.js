@@ -977,6 +977,258 @@ export const HG_PHYSIO_ENGINE = {
       programUpdatedAt: resolvedTime,
       updatedAt: Math.max(Number(base.updatedAt || 0), resolvedTime)
     };
+  },
+
+  inferEquipmentType(exercise) {
+    if (exercise?.equipmentType) return exercise.equipmentType;
+    const n = String(exercise?.name || "").toLowerCase();
+    if (/\b(barbell|bb)\b/.test(n)) return "Barbell";
+    if (/\b(db|dumbbell|goblet|sumo)\b/.test(n)) return "Dumbbell";
+    if (/\bcable\b/.test(n)) return "Cable";
+    if (/\b(machine|leg press|lat pulldown|smith)\b/.test(n)) return "Machine";
+    return exercise?.startValue == null || exercise?.startValue === "" ? "Bodyweight" : "Barbell";
+  },
+
+  inferDefaultWeightMode(equipmentType, exerciseName = "") {
+    if (equipmentType !== "Dumbbell") return "total";
+    const n = String(exerciseName || "").toLowerCase();
+    if (/\b(goblet|single[- ]?arm|1[- ]?arm|sumo|crunch|triceps?|overhead ext(?:ension)?|bent[- ]?over row|lateral lunge|woodchop|suitcase)\b/.test(n)) {
+      return "total";
+    }
+    return "perSide";
+  },
+
+  parsePrescriptionRange(setsReps) {
+    const str = String(setsReps || "").trim();
+    const match = str.match(/(\d+)\s*[×x]\s*(\d+)(?:\s*[–-]\s*(\d+))?/i);
+    if (!match) return { sets: 3, minReps: 10, maxReps: 10 };
+    const sets = Math.max(1, Number.parseInt(match[1], 10) || 3);
+    const minReps = Math.max(1, Number.parseInt(match[2], 10) || 10);
+    const maxReps = match[3] ? Math.max(minReps, Number.parseInt(match[3], 10) || minReps) : minReps;
+    return { sets, minReps, maxReps };
+  },
+
+  getAchievableIncrements(plates, isPerSide) {
+    const sortedPlates = [...new Set((plates || []).map(Number))].filter(p => p > 0).sort((a, b) => a - b);
+    if (sortedPlates.length === 0) return [1.5, 2.5, 5];
+
+    const jumps = new Set();
+    if (isPerSide) {
+      for (const p of sortedPlates) {
+        jumps.add(p);
+        jumps.add(p * 2);
+      }
+      for (let i = 0; i < sortedPlates.length; i++) {
+        for (let j = i + 1; j < sortedPlates.length; j++) {
+          jumps.add(sortedPlates[i] + sortedPlates[j]);
+          jumps.add(sortedPlates[i] * 2 + sortedPlates[j] * 2);
+        }
+      }
+    } else {
+      for (const p of sortedPlates) jumps.add(p * 2);
+      for (let i = 0; i < sortedPlates.length; i++) {
+        for (let j = i + 1; j < sortedPlates.length; j++) {
+          jumps.add(sortedPlates[i] * 2 + sortedPlates[j] * 2);
+        }
+      }
+      for (const p of sortedPlates) jumps.add(p * 4);
+    }
+    return Array.from(jumps).sort((a, b) => a - b);
+  },
+
+  computePlateBreakdown(targetWeight, baseWeight, plates = [1.5, 2.5, 5], divideByTwo = true) {
+    const target = Number(targetWeight);
+    const base = Number(baseWeight);
+    if (!Number.isFinite(target) || !Number.isFinite(base) || target <= base) return null;
+
+    const needed = divideByTwo ? (target - base) / 2 : (target - base);
+    const rawTarget = Math.round(needed * 1000);
+    if (rawTarget <= 0) return null;
+
+    const sortedPlates = [...new Set((plates || []).map(Number))]
+      .filter(p => Number.isFinite(p) && p > 0)
+      .sort((a, b) => b - a);
+    const rawPlates = sortedPlates.map(p => Math.round(p * 1000)).filter(u => u > 0);
+    if (rawPlates.length === 0) return null;
+
+    const gcd = (a, b) => (b === 0 ? a : gcd(b, a % b));
+    let factor = rawTarget;
+    for (const u of rawPlates) factor = gcd(factor, u);
+    const targetUnits = rawTarget / factor;
+    if (targetUnits <= 0 || targetUnits > 50000) return null;
+    const pUnitsList = rawPlates.map(u => u / factor);
+
+    const dp = new Array(targetUnits + 1).fill(Infinity);
+    const choice = new Array(targetUnits + 1).fill(-1);
+    dp[0] = 0;
+
+    for (let u = 1; u <= targetUnits; u++) {
+      for (let i = 0; i < pUnitsList.length; i++) {
+        const pUnits = pUnitsList[i];
+        if (pUnits <= u && dp[u - pUnits] + 1 < dp[u]) {
+          dp[u] = dp[u - pUnits] + 1;
+          choice[u] = i;
+        }
+      }
+    }
+
+    if (!Number.isFinite(dp[targetUnits])) return null;
+
+    const counts = new Map();
+    let cur = targetUnits;
+    while (cur > 0 && choice[cur] !== -1) {
+      const p = sortedPlates[choice[cur]];
+      counts.set(p, (counts.get(p) || 0) + 1);
+      cur -= pUnitsList[choice[cur]];
+    }
+
+    return sortedPlates
+      .filter(p => counts.has(p))
+      .map(p => ({ plate: p, count: counts.get(p) }));
+  },
+
+  _rpeToFeeling(rpe) {
+    if (rpe == null || rpe === "") return "good";
+    const value = Number(rpe);
+    if (value <= 3) return "very_easy";
+    if (value <= 6) return "good";
+    if (value <= 8) return "challenging";
+    return "very_hard";
+  },
+
+  _extractLogCompletion(log) {
+    if (!log) return { sets: 0, reps: 0 };
+    if (Array.isArray(log.sets)) {
+      const repVals = log.sets.map(s => Number(s?.reps ?? s ?? 0)).filter(n => Number.isFinite(n) && n >= 0);
+      return {
+        sets: log.sets.length,
+        reps: repVals.length > 0 ? Math.min(...repVals) : 0
+      };
+    }
+    const sets = Number(log.sets || 0);
+    let reps = 0;
+    if (typeof log.reps === "string" && log.reps.includes(",")) {
+      const repVals = log.reps.split(",").map(s => Number.parseInt(s.trim(), 10)).filter(n => Number.isFinite(n) && n >= 0);
+      reps = repVals.length > 0 ? Math.min(...repVals) : 0;
+    } else {
+      reps = Number.parseInt(log.reps, 10) || 0;
+    }
+    return { sets, reps };
+  },
+
+  computeDoubleProgression({ exercise, logs = [], plates = [1.5, 2.5, 5], equipmentConfig = {} }) {
+    if (!exercise) return null;
+    const sortedLogs = [...(Array.isArray(logs) ? logs : [])].sort((a, b) =>
+      (b?.date || "").localeCompare(a?.date || "") || ((Number(b?.timestamp) || 0) - (Number(a?.timestamp) || 0))
+    );
+    const previous = sortedLogs[0] || null;
+    const isPerSide = exercise.weightMode === "perSide";
+    const eqType = this.inferEquipmentType(exercise);
+    const { sets: targetSets, minReps, maxReps } = this.parsePrescriptionRange(exercise.setsReps);
+    const hasNumericWeight = v => v != null && v !== "" && Number.isFinite(Number(v));
+
+    let recWeight = null;
+    let recReps = minReps;
+    let reason = "";
+    let overloadType = "initial";
+
+    const isWeighted = previous ? hasNumericWeight(previous.weight) : hasNumericWeight(exercise.startValue);
+
+    if (!isWeighted) {
+      if (!previous) {
+        recReps = minReps;
+        reason = exercise.startLabel || "Bodyweight / Timed baseline";
+      } else {
+        const feel = previous.feeling || this._rpeToFeeling(previous.rpe);
+        const progressable = ["very_easy", "easy", "good_easy", "good"].includes(feel);
+        const { sets: doneSets, reps: doneReps } = this._extractLogCompletion(previous);
+        const step = exercise.metric === "seconds" ? 5 : 1;
+        if (doneSets >= targetSets && doneReps >= maxReps && progressable) {
+          recReps = doneReps + step;
+          overloadType = "increase";
+          reason = `Progressive overload: +${step}${exercise.metric === "seconds" ? "s" : " rep"} (hit ${doneSets}×${doneReps} cleanly)`;
+        } else {
+          recReps = doneReps > 0 ? Math.max(minReps, doneReps) : minReps;
+          overloadType = "maintain";
+          reason = recReps > maxReps
+            ? `Hold ${recReps}${exercise.metric === "seconds" ? "s" : " reps"} — last session felt ${feel.replace("_", " ")}`
+            : `Consolidate at ${recReps}${exercise.metric === "seconds" ? "s" : " reps"} toward ${targetSets}×${maxReps}`;
+        }
+      }
+      return {
+        recommendedWeight: null,
+        recommendedReps: recReps,
+        formattedWeight: exercise.startLabel || "Bodyweight",
+        reason,
+        overloadType,
+        previousWeight: null,
+        possibleJumps: [],
+        plateBreakdown: null,
+        plates
+      };
+    }
+
+    if (!previous) {
+      recWeight = Number(exercise.startValue);
+      recReps = minReps;
+      overloadType = "initial";
+      reason = `Starting plan weight: ${recWeight}${exercise.unit || "kg"} × ${minReps}`;
+    } else {
+      const prevW = Number(previous.weight);
+      const feel = previous.feeling || this._rpeToFeeling(previous.rpe);
+      const progressable = ["very_easy", "easy", "good_easy", "good"].includes(feel);
+      const { sets: doneSets, reps: doneReps } = this._extractLogCompletion(previous);
+      const increments = this.getAchievableIncrements(plates, isPerSide);
+      const smallestInc = increments[0] || (isPerSide ? 1.5 : 3.0);
+      const widened = prevW > 0 && (smallestInc / prevW) > 0.10;
+      const activeMax = widened ? maxReps + 2 : maxReps;
+
+      if (doneSets >= targetSets && doneReps >= activeMax && progressable) {
+        recWeight = Math.round((prevW + smallestInc) * 100) / 100;
+        recReps = minReps;
+        overloadType = "increase";
+        reason = `Progressive overload: +${smallestInc}kg (hit ${doneSets}×${doneReps}, reset to ${minReps} reps)`;
+      } else if (!progressable) {
+        recWeight = prevW;
+        recReps = Math.max(minReps, Math.min(activeMax, doneReps || minReps));
+        overloadType = "maintain";
+        reason = `Maintain ${prevW}kg × ${recReps} — last session felt ${feel.replace("_", " ")}`;
+      } else {
+        recWeight = prevW;
+        recReps = Math.min(activeMax, Math.max(minReps, doneReps + 1));
+        overloadType = widened && doneReps >= maxReps ? "climb" : "maintain";
+        reason = widened && doneReps >= maxReps
+          ? `Hold ${prevW}kg & climb to ${recReps} reps (+${smallestInc}kg jump >10% — bridge to ${activeMax} reps first)`
+          : `Hold ${prevW}kg & aim for ${recReps} reps toward ${activeMax}-rep ceiling`;
+      }
+    }
+
+    let plateBreakdown = null;
+    if (recWeight != null && Number.isFinite(recWeight)) {
+      if (eqType === "Barbell" && !isPerSide) {
+        plateBreakdown = this.computePlateBreakdown(recWeight, Number(equipmentConfig?.barbellWeight || 20), plates, true);
+      } else if (eqType === "Dumbbell" && isPerSide) {
+        plateBreakdown = this.computePlateBreakdown(recWeight, Number(equipmentConfig?.dbHandleWeight || 2), plates, false);
+      }
+    }
+
+    const baseW = previous ? Number(previous.weight) : recWeight;
+    const possibleJumps = this.getAchievableIncrements(plates, isPerSide).slice(0, 4).map(inc => {
+      const totalWeight = Math.round((baseW + inc) * 100) / 100;
+      return { increment: inc, totalWeight, label: `+${inc}kg (${totalWeight}kg)` };
+    });
+
+    return {
+      recommendedWeight: recWeight,
+      recommendedReps: recReps,
+      formattedWeight: `${Number(recWeight.toFixed(2))}${exercise.unit || "kg"}${isPerSide ? " each" : ""}`,
+      reason,
+      overloadType,
+      previousWeight: previous?.weight ?? null,
+      possibleJumps,
+      plateBreakdown,
+      plates
+    };
   }
 };
 

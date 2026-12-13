@@ -843,4 +843,167 @@ test("U27: mergeActiveProgramIntoProfile preserves decoupled logs and health met
   assert.deepEqual(merged.sleepLogs, currentProfile.sleepLogs);
 });
 
+test("U28: parsePrescriptionRange parses ranges, single numbers, and falls back on non-numeric", () => {
+  assert.deepEqual(HG_PHYSIO_ENGINE.parsePrescriptionRange("3 × 8–10"), { sets: 3, minReps: 8, maxReps: 10 });
+  assert.deepEqual(HG_PHYSIO_ENGINE.parsePrescriptionRange("3 x 8-12"), { sets: 3, minReps: 8, maxReps: 12 });
+  assert.deepEqual(HG_PHYSIO_ENGINE.parsePrescriptionRange("4 × 6"), { sets: 4, minReps: 6, maxReps: 6 });
+  assert.deepEqual(HG_PHYSIO_ENGINE.parsePrescriptionRange("3 × 10/leg"), { sets: 3, minReps: 10, maxReps: 10 });
+  assert.deepEqual(HG_PHYSIO_ENGINE.parsePrescriptionRange("AMRAP"), { sets: 3, minReps: 10, maxReps: 10 });
+  assert.deepEqual(HG_PHYSIO_ENGINE.parsePrescriptionRange(""), { sets: 3, minReps: 10, maxReps: 10 });
+});
+
+test("U29: computePlateBreakdown uses exact minimum-plate DP for non-canonical plates [1.5, 2.5, 5]", () => {
+  // AE2: 46kg on 20kg bar = 13kg per side -> 2x5kg + 2x1.5kg (greedy would fail with 2x5 + 2.5 = 12.5kg)
+  const barbell46 = HG_PHYSIO_ENGINE.computePlateBreakdown(46, 20, [1.5, 2.5, 5], true);
+  assert.deepEqual(barbell46, [
+    { plate: 5, count: 2 },
+    { plate: 1.5, count: 2 }
+  ]);
+
+  // perSide dumbbell: 6.5kg with 2kg handle = 4.5kg plates -> 3x1.5kg
+  const db65 = HG_PHYSIO_ENGINE.computePlateBreakdown(6.5, 2, [1.5, 2.5, 5], false);
+  assert.deepEqual(db65, [{ plate: 1.5, count: 3 }]);
+
+  // Boundary and non-decomposable cases
+  assert.equal(HG_PHYSIO_ENGINE.computePlateBreakdown(20, 20, [1.5, 2.5, 5], true), null);
+  assert.equal(HG_PHYSIO_ENGINE.computePlateBreakdown(15, 20, [1.5, 2.5, 5], true), null);
+  assert.equal(HG_PHYSIO_ENGINE.computePlateBreakdown(24, 20, [1.5, 2.5, 5], true), null);
+  assert.equal(HG_PHYSIO_ENGINE.computePlateBreakdown(21, 20, [1.5, 2.5, 5], true), null);
+  assert.equal(HG_PHYSIO_ENGINE.computePlateBreakdown(46, 20, [], true), null);
+  assert.equal(HG_PHYSIO_ENGINE.computePlateBreakdown(1e7, 20, [1.5, 2.5, 5], true), null);
+});
+
+test("U30: computeDoubleProgression widens rep ceiling by +2 when smallest plate jump > 10% and resets reps on weight step", () => {
+  // AE1: DB Lateral Raise 5kg, perSide, 3x12-14, smallest jump +1.5kg is 30% (>10%)
+  const dbLateral = { id: "lateral_raise_e", name: "DB lateral raise", equipmentType: "Dumbbell", weightMode: "perSide", setsReps: "3 × 12–14", unit: "kg" };
+  const logHit14 = [{ id: "l1", exerciseId: "lateral_raise_e", date: "2026-12-10", weight: 5, sets: 3, reps: 14, feeling: "good" }];
+  const recWidened = HG_PHYSIO_ENGINE.computeDoubleProgression({
+    exercise: dbLateral,
+    logs: logHit14,
+    plates: [1.5, 2.5, 5],
+    equipmentConfig: { plates: [1.5, 2.5, 5], barbellWeight: 20, dbHandleWeight: 2 }
+  });
+  assert.equal(recWidened.recommendedWeight, 5);
+  assert.equal(recWidened.recommendedReps, 15);
+  assert.equal(recWidened.overloadType, "climb");
+
+  // Once widened ceiling (16) is hit -> steps to 6.5kg and resets reps to 12
+  const logHit16 = [{ id: "l2", exerciseId: "lateral_raise_e", date: "2026-12-12", weight: 5, sets: 3, reps: 16, feeling: "good" }];
+  const recStepped = HG_PHYSIO_ENGINE.computeDoubleProgression({
+    exercise: dbLateral,
+    logs: logHit16,
+    plates: [1.5, 2.5, 5],
+    equipmentConfig: { plates: [1.5, 2.5, 5], barbellWeight: 20, dbHandleWeight: 2 }
+  });
+  assert.equal(recStepped.recommendedWeight, 6.5);
+  assert.equal(recStepped.recommendedReps, 12);
+  assert.equal(recStepped.overloadType, "increase");
+
+  // AE2: Barbell RDL 43kg, total, 4x6-8, smallest jump +3kg is 7% (<=10%) -> steps to 46kg & resets to 6
+  const rdl = { id: "rdl", name: "Barbell RDL", equipmentType: "Barbell", weightMode: "total", setsReps: "4 × 6–8", unit: "kg" };
+  const recRdl = HG_PHYSIO_ENGINE.computeDoubleProgression({
+    exercise: rdl,
+    logs: [{ id: "l3", exerciseId: "rdl", date: "2026-12-12", weight: 43, sets: 4, reps: 8, feeling: "good" }],
+    plates: [1.5, 2.5, 5],
+    equipmentConfig: { plates: [1.5, 2.5, 5], barbellWeight: 20, dbHandleWeight: 2 }
+  });
+  assert.equal(recRdl.recommendedWeight, 46);
+  assert.equal(recRdl.recommendedReps, 6);
+  assert.deepEqual(recRdl.plateBreakdown, [{ plate: 5, count: 2 }, { plate: 1.5, count: 2 }]);
+});
+
+test("U31: computeDoubleProgression holds on missed sets/reps/feeling, keeps bodyweight progression, and skips plates on Cable/Machine/total-DB", () => {
+  const bench = { id: "floorpress", name: "Barbell floor press", equipmentType: "Barbell", weightMode: "total", setsReps: "4 × 8–10", unit: "kg" };
+  // Missed reps (4x7) even if rated good -> hold 40kg, target 8
+  const missed = HG_PHYSIO_ENGINE.computeDoubleProgression({
+    exercise: bench,
+    logs: [{ id: "l1", exerciseId: "floorpress", date: "2026-12-10", weight: 40, sets: 4, reps: 7, feeling: "good" }],
+    plates: [1.5, 2.5, 5]
+  });
+  assert.equal(missed.recommendedWeight, 40);
+  assert.equal(missed.recommendedReps, 8);
+
+  // Missed sets (2x10 on 4x8-10) -> hold 40kg
+  const missedSets = HG_PHYSIO_ENGINE.computeDoubleProgression({
+    exercise: bench,
+    logs: [{ id: "l1b", exerciseId: "floorpress", date: "2026-12-10", weight: 40, sets: 2, reps: 10, feeling: "good" }],
+    plates: [1.5, 2.5, 5]
+  });
+  assert.equal(missedSets.recommendedWeight, 40);
+
+  // Comma-separated / array sets with 0-rep set -> holds weight
+  const arrayZero = HG_PHYSIO_ENGINE.computeDoubleProgression({
+    exercise: bench,
+    logs: [{ id: "l1c", exerciseId: "floorpress", date: "2026-12-10", weight: 40, sets: [{ reps: 10 }, { reps: 10 }, { reps: 10 }, { reps: 0 }], feeling: "good" }],
+    plates: [1.5, 2.5, 5]
+  });
+  assert.equal(arrayZero.recommendedWeight, 40);
+
+  // Challenging / very_hard / pain ratings at ceiling -> hold weight & reps
+  for (const feeling of ["challenging", "very_hard", "pain"]) {
+    const held = HG_PHYSIO_ENGINE.computeDoubleProgression({
+      exercise: bench,
+      logs: [{ id: "l2", exerciseId: "floorpress", date: "2026-12-10", weight: 40, sets: 4, reps: 10, feeling }],
+      plates: [1.5, 2.5, 5]
+    });
+    assert.equal(held.recommendedWeight, 40);
+    assert.equal(held.recommendedReps, 10);
+  }
+
+  // AE4: Timed bodyweight plank (3x45s) -> +5s to 50s, and holding at 50s on challenging does NOT regress to 45s
+  const plank = { id: "plank", name: "Plank", equipmentType: "Bodyweight", metric: "seconds", setsReps: "3 × 45", unit: "kg" };
+  const recPlank = HG_PHYSIO_ENGINE.computeDoubleProgression({
+    exercise: plank,
+    logs: [{ id: "l3", exerciseId: "plank", date: "2026-12-10", weight: null, sets: 3, reps: 45, feeling: "good" }],
+    plates: [1.5, 2.5, 5]
+  });
+  assert.equal(recPlank.recommendedWeight, null);
+  assert.equal(recPlank.recommendedReps, 50);
+  assert.equal(recPlank.plateBreakdown, null);
+
+  const holdPlank50 = HG_PHYSIO_ENGINE.computeDoubleProgression({
+    exercise: plank,
+    logs: [{ id: "l3b", exerciseId: "plank", date: "2026-12-12", weight: null, sets: 3, reps: 50, feeling: "challenging" }],
+    plates: [1.5, 2.5, 5]
+  });
+  assert.equal(holdPlank50.recommendedReps, 50);
+
+  // Rep-based bodyweight exercise -> +1 rep
+  const pushup = { id: "pushup", name: "Push-Up", equipmentType: "Bodyweight", setsReps: "3 × 10", unit: "kg", startValue: "" };
+  const recPushup = HG_PHYSIO_ENGINE.computeDoubleProgression({
+    exercise: pushup,
+    logs: [{ id: "l4", exerciseId: "pushup", date: "2026-12-10", weight: null, sets: 3, reps: 10, feeling: "easy" }],
+    plates: [1.5, 2.5, 5]
+  });
+  assert.equal(recPushup.recommendedWeight, null);
+  assert.equal(recPushup.recommendedReps, 11);
+
+  // Cable, Machine, and total-mode Dumbbell omit plateBreakdown
+  for (const ex of [
+    { id: "cable_row", name: "Cable Row", equipmentType: "Cable", weightMode: "total", setsReps: "3 × 10", startValue: 40 },
+    { id: "leg_press", name: "Leg Press", equipmentType: "Machine", weightMode: "total", setsReps: "3 × 10", startValue: 100 },
+    { id: "goblet_squat_e", name: "DB goblet squat", equipmentType: "Dumbbell", weightMode: "total", setsReps: "3 × 10", startValue: 20 }
+  ]) {
+    const rec = HG_PHYSIO_ENGINE.computeDoubleProgression({ exercise: ex, logs: [], plates: [1.5, 2.5, 5] });
+    assert.equal(rec.plateBreakdown, null);
+  }
+});
+
+test("U32: inferEquipmentType and inferDefaultWeightMode handle seed exercises and single-DB lifts", () => {
+  assert.equal(HG_PHYSIO_ENGINE.inferEquipmentType({ name: "Barbell RDL", startValue: 43 }), "Barbell");
+  assert.equal(HG_PHYSIO_ENGINE.inferEquipmentType({ name: "DB goblet squat", startValue: null }), "Dumbbell");
+  assert.equal(HG_PHYSIO_ENGINE.inferEquipmentType({ name: "Lat pulldown", startValue: null }), "Machine");
+  assert.equal(HG_PHYSIO_ENGINE.inferEquipmentType({ name: "Cable fly", startValue: 15 }), "Cable");
+  assert.equal(HG_PHYSIO_ENGINE.inferEquipmentType({ name: "Plank", startValue: null }), "Bodyweight");
+  assert.equal(HG_PHYSIO_ENGINE.inferEquipmentType(null), "Bodyweight");
+
+  assert.equal(HG_PHYSIO_ENGINE.inferDefaultWeightMode("Dumbbell", "DB overhead press"), "perSide");
+  assert.equal(HG_PHYSIO_ENGINE.inferDefaultWeightMode("Dumbbell", "DB goblet squat"), "total");
+  assert.equal(HG_PHYSIO_ENGINE.inferDefaultWeightMode("Dumbbell", "Single-arm DB row"), "total");
+  assert.equal(HG_PHYSIO_ENGINE.inferDefaultWeightMode("Dumbbell", "DB overhead triceps extension"), "total");
+  assert.equal(HG_PHYSIO_ENGINE.inferDefaultWeightMode("Dumbbell", "DB woodchop low-to-high"), "total");
+  assert.equal(HG_PHYSIO_ENGINE.inferDefaultWeightMode("Dumbbell", "DB suitcase carry"), "total");
+  assert.equal(HG_PHYSIO_ENGINE.inferDefaultWeightMode("Barbell", "Barbell RDL"), "total");
+});
+
 
