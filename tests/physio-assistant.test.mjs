@@ -1153,5 +1153,32 @@ test("U38: filterHistoryLogs supports searchQuery across activeName/notes/date a
   assert.deepEqual(HG_PHYSIO_ENGINE.filterHistoryLogs(logs, { searchQuery: "2026-12-02" }).map(l => l.id), ["2"]);
 });
 
+test("U39: enqueueMutationItem and advanceMutationRetry transition to dead-letter after 3 failed attempts", () => {
+  const { queue, mutation } = HG_PHYSIO_ENGINE.enqueueMutationItem([], "elliott", "save_log", { id: "w1" }, 1000);
+  assert.equal(queue.length, 1);
+  assert.equal(mutation.retryCount, 0);
+
+  const r1 = HG_PHYSIO_ENGINE.advanceMutationRetry(mutation, "timeout", 3, 2000);
+  assert.equal(r1.deadLetter, false);
+  assert.equal(r1.item.retryCount, 1);
+
+  const r2 = HG_PHYSIO_ENGINE.advanceMutationRetry(r1.item, "timeout", 3, 3000);
+  assert.equal(r2.deadLetter, false);
+  assert.equal(r2.item.retryCount, 2);
+
+  const r3 = HG_PHYSIO_ENGINE.advanceMutationRetry(r2.item, "permission denied", 3, 4000);
+  assert.equal(r3.deadLetter, true);
+  assert.equal(r3.item.retryCount, 3);
+  assert.match(r3.reason, /Exceeded 3 attempts/);
+});
+
+test("U40: deriveSyncReceiptState maps online, queued, offline, and dead-letter states truthfully", () => {
+  assert.equal(HG_PHYSIO_ENGINE.deriveSyncReceiptState({ isOnline: true, syncStatus: "synced", queueCount: 0, deadLetterCount: 0 }).statusText, "Cloud Synced");
+  assert.equal(HG_PHYSIO_ENGINE.deriveSyncReceiptState({ isOnline: true, syncStatus: "synced", queueCount: 2, deadLetterCount: 0 }).statusText, "Saved locally · Retry pending (2)");
+  assert.equal(HG_PHYSIO_ENGINE.deriveSyncReceiptState({ isOnline: true, syncStatus: "synced", queueCount: 0, deadLetterCount: 1 }).statusText, "Sync failed — tap to retry");
+  assert.equal(HG_PHYSIO_ENGINE.deriveSyncReceiptState({ isOnline: false, syncStatus: "offline", queueCount: 3, deadLetterCount: 0 }).statusText, "Offline (3 queued)");
+  assert.equal(HG_PHYSIO_ENGINE.deriveSyncReceiptState({ isOnline: false, syncStatus: "offline", queueCount: 0, deadLetterCount: 0 }).statusText, "Offline");
+});
+
 
 

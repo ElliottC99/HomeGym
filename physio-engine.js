@@ -1561,6 +1561,84 @@ export const HG_PHYSIO_ENGINE = {
       }
       return true;
     });
+  },
+
+  /**
+   * Append a new mutation to an outbox array without mutating the input array.
+   */
+  enqueueMutationItem(queue, userId, type, payload, now = Date.now()) {
+    const list = Array.isArray(queue) ? [...queue] : [];
+    const mutation = {
+      id: "mut_" + now + "_" + Math.random().toString(36).slice(2, 7),
+      userId,
+      type,
+      payload,
+      retryCount: 0,
+      timestamp: now
+    };
+    list.push(mutation);
+    return { queue: list, mutation };
+  },
+
+  /**
+   * Advance retry metadata for a failed outbox item and classify whether it
+   * has reached the dead-letter threshold (default: 3 failed flush attempts).
+   */
+  advanceMutationRetry(item, errorMsg, maxRetries = 3, now = Date.now()) {
+    const retries = (Number(item?.retryCount) || 0) + 1;
+    const msg = errorMsg || "Unknown sync error";
+    const updated = {
+      ...(item || {}),
+      retryCount: retries,
+      lastError: msg,
+      lastAttempt: now
+    };
+    return {
+      item: updated,
+      deadLetter: retries >= maxRetries,
+      reason: retries >= maxRetries ? `Exceeded ${maxRetries} attempts: ${msg}` : null
+    };
+  },
+
+  /**
+   * Derive the truthful Header sync pill state from connectivity, syncStatus,
+   * pending outbox count, and dead-letter count.
+   */
+  deriveSyncReceiptState({ isOnline = true, syncStatus = "local-only", queueCount = 0, deadLetterCount = 0 } = {}) {
+    const q = Math.max(0, Number(queueCount) || 0);
+    const dlq = Math.max(0, Number(deadLetterCount) || 0);
+
+    if (!isOnline) {
+      return {
+        statusText: q > 0 ? `Offline (${q} queued)` : "Offline",
+        dotColor: "#f59e0b",
+        glow: false
+      };
+    }
+    if (dlq > 0) {
+      return {
+        statusText: "Sync failed — tap to retry",
+        dotColor: "#ef4444",
+        glow: false
+      };
+    }
+    if (q > 0) {
+      return {
+        statusText: syncStatus === "syncing" ? `Syncing (${q})…` : `Saved locally · Retry pending (${q})`,
+        dotColor: "#f59e0b",
+        glow: false
+      };
+    }
+    if (syncStatus === "synced") {
+      return { statusText: "Cloud Synced", dotColor: "#10b981", glow: true };
+    }
+    if (syncStatus === "syncing") {
+      return { statusText: "Syncing…", dotColor: "#3b82f6", glow: false };
+    }
+    if (syncStatus === "connecting") {
+      return { statusText: "Connecting…", dotColor: "#3b82f6", glow: false };
+    }
+    return { statusText: "Local cache", dotColor: "#3b82f6", glow: false };
   }
 };
 

@@ -137,6 +137,13 @@
   }
   window.formatExerciseDisplayName = formatExerciseDisplayName;
 
+  function formatSyncToast(verb, receipt, prefix = "") {
+    const label = prefix ? `${prefix} · ` : "";
+    if (receipt && receipt.synced) return `${label}${verb} locally · Synced to cloud`;
+    if (receipt && receipt.queued) return `${label}${verb} locally · Retry pending`;
+    return `${label}${verb} locally`;
+  }
+
   function calculateBrzycki1RM(weight, reps) {
     if (typeof HG_PHYSIO_ENGINE !== "undefined" && typeof HG_PHYSIO_ENGINE.calculateBrzycki1RM === "function") {
       return HG_PHYSIO_ENGINE.calculateBrzycki1RM(weight, reps);
@@ -475,7 +482,7 @@
       ];
 
       let totalUploaded = 0;
-      const serverTs = (window.firebase?.firestore?.FieldValue?.serverTimestamp
+      const serverTs = (firestoreEnabled() && window.firebase?.firestore?.FieldValue?.serverTimestamp
         ? window.firebase.firestore.FieldValue.serverTimestamp()
         : new Date().toISOString());
 
@@ -703,8 +710,8 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
   const firestoreEnabled = () => window.HG_ENABLE_FIRESTORE === true;
 
   function getOfflineQueue() {
-    if (!firestoreEnabled()) return [];
-    return storageGet(QUEUE_STORAGE_KEY, []);
+    const q = storageGet(QUEUE_STORAGE_KEY, []);
+    return Array.isArray(q) ? q : [];
   }
 
   function saveOfflineQueue(queue) {
@@ -712,7 +719,8 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
   }
 
   function getDeadLetterQueue() {
-    return storageGet(DEAD_LETTER_QUEUE_KEY, []);
+    const q = storageGet(DEAD_LETTER_QUEUE_KEY, []);
+    return Array.isArray(q) ? q : [];
   }
 
   function saveDeadLetterQueue(queue) {
@@ -735,20 +743,41 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
   }
 
   function enqueueOfflineMutation(userId, type, payload) {
-    if (!firestoreEnabled()) return null;
     const queue = getOfflineQueue();
-    const mutation = {
-      id: "mut_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      userId,
-      type,
-      payload,
-      retryCount: 0,
-      timestamp: Date.now()
-    };
-    queue.push(mutation);
-    saveOfflineQueue(queue);
-    console.log(`[PlatePlan Offline Queue] Enqueued ${type} for ${userId} (${queue.length} pending mutations)`);
+    let mutation;
+    let nextQueue;
+    if (window.HG_PHYSIO_ENGINE?.enqueueMutationItem) {
+      const res = window.HG_PHYSIO_ENGINE.enqueueMutationItem(queue, userId, type, payload);
+      nextQueue = res.queue;
+      mutation = res.mutation;
+    } else {
+      mutation = {
+        id: "mut_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+        userId,
+        type,
+        payload,
+        retryCount: 0,
+        timestamp: Date.now()
+      };
+      nextQueue = [...queue, mutation];
+    }
+    saveOfflineQueue(nextQueue);
+    console.log(`[PlatePlan Offline Queue] Enqueued ${type} for ${userId} (${nextQueue.length} pending mutations)`);
     return mutation;
+  }
+
+  function requeueDeadLetterItems() {
+    const dlq = getDeadLetterQueue();
+    if (!dlq.length) return 0;
+    const queue = getOfflineQueue();
+    const resetItems = dlq.map(item => ({
+      ...item,
+      retryCount: 0,
+      lastError: null
+    }));
+    saveOfflineQueue([...queue, ...resetItems]);
+    saveDeadLetterQueue([]);
+    return resetItems.length;
   }
 
   function sortSessionsByDay(sessions) {
@@ -879,110 +908,139 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
     saveDeadLetterQueue,
     moveToDeadLetterQueue,
     enqueueOfflineMutation,
+    requeueDeadLetterItems,
 
     async processOfflineQueue(onProgress) {
       if (isProcessingOfflineQueue) {
-        return { processed: 0, remaining: getOfflineQueue().length, busy: true };
+        return { processed: 0, remaining: getOfflineQueue().length, deadLetterCount: getDeadLetterQueue().length, busy: true };
       }
       if (!navigator.onLine) {
-        return { processed: 0, remaining: getOfflineQueue().length };
+        return { processed: 0, remaining: getOfflineQueue().length, deadLetterCount: getDeadLetterQueue().length };
       }
       const fs = this.getFirestore();
-      if (!fs) return { processed: 0, remaining: getOfflineQueue().length };
+      const rtdb = this.getRTDB();
+      if (!fs && !rtdb) {
+        return { processed: 0, remaining: getOfflineQueue().length, deadLetterCount: getDeadLetterQueue().length };
+      }
 
       const queue = getOfflineQueue();
-      if (!queue.length) return { processed: 0, remaining: 0 };
+      if (!queue.length) return { processed: 0, remaining: 0, deadLetterCount: getDeadLetterQueue().length };
 
       isProcessingOfflineQueue = true;
       console.log(`[PlatePlan Offline Queue] Draining ${queue.length} offline mutations...`);
+      const snapshotIds = new Set(queue.map(m => m?.id).filter(Boolean));
       const failed = [];
       let processed = 0;
 
-      for (const item of queue) {
-        if (!item || typeof item !== "object") {
-          console.warn("[PlatePlan Offline Queue] Discarding null/non-object mutation from queue");
-          continue;
+      const assertSynced = (res, fallbackLabel) => {
+        if (!res || res.synced === false) {
+          throw new Error(res?.error || `${fallbackLabel} did not sync to cloud`);
         }
+      };
 
-        const { userId, type, payload } = item;
-        if (!userId || !type || !payload || typeof payload !== "object") {
-          moveToDeadLetterQueue(item, "Missing required fields (userId, type, or payload)");
-          continue;
-        }
-
-        // Schema validation: record mutations must have an id
-        if (!payload.id && type !== "save_program" && type !== "save_plateplan") {
-          moveToDeadLetterQueue(item, `Missing payload.id for mutation type: ${type}`);
-          continue;
-        }
-
-        try {
-          if (type === "save_log") {
-            const clean = { ...payload, updatedAt: payload.updatedAt || Date.now() };
-            await fs.collection("gym_users").doc(userId).collection("logs").doc(String(clean.id)).set(clean, { merge: true });
-            await fs.collection("gym_users").doc(userId).collection("exercise_logs").doc(String(clean.id)).set(clean, { merge: true }).catch(() => {});
-            processed++;
-          } else if (type === "delete_log") {
-            await fs.collection("gym_users").doc(userId).collection("logs").doc(String(payload.id)).delete();
-            await fs.collection("gym_users").doc(userId).collection("exercise_logs").doc(String(payload.id)).delete().catch(() => {});
-            processed++;
-          } else if (type === "save_program" || type === "save_plateplan") {
-            const clean = { ...payload, updatedAt: payload.updatedAt || Date.now() };
-            await fs.collection("gym_users").doc(userId).collection("active_program").doc("current").set(clean, { merge: true });
-            await fs.collection("gym_users").doc(userId).collection("plateplan").doc("current").set(clean, { merge: true }).catch(() => {});
-            processed++;
-          } else if (type === "save_metric") {
-            const { metricType, ...clean } = payload;
-            await this.saveMetricEntry(userId, metricType, clean, { skipQueue: true });
-            processed++;
-          } else if (type === "delete_metric") {
-            await this.deleteMetricEntry(userId, payload.metricType, payload.id, { skipQueue: true });
-            processed++;
-          } else if (type === "save_readiness") {
-            await this.saveMetricEntry(userId, "readiness", payload, { skipQueue: true });
-            processed++;
-          } else if (type === "delete_readiness") {
-            await this.deleteMetricEntry(userId, "readiness", payload.id, { skipQueue: true });
-            processed++;
-          } else if (type === "save_bodyweight" || type === "save_weight") {
-            await this.saveMetricEntry(userId, "weight", payload, { skipQueue: true });
-            processed++;
-          } else if (type === "delete_bodyweight" || type === "delete_weight") {
-            await this.deleteMetricEntry(userId, "weight", payload.id, { skipQueue: true });
-            processed++;
-          } else if (type === "save_sleep") {
-            await this.saveMetricEntry(userId, "sleep", payload, { skipQueue: true });
-            processed++;
-          } else if (type === "delete_sleep") {
-            await this.deleteMetricEntry(userId, "sleep", payload.id, { skipQueue: true });
-            processed++;
-          } else {
-            moveToDeadLetterQueue(item, `Unrecognized mutation type: ${type}`);
+      try {
+        for (const item of queue) {
+          if (!item || typeof item !== "object") {
+            console.warn("[PlatePlan Offline Queue] Discarding null/non-object mutation from queue");
+            continue;
           }
-        } catch (err) {
-          const retries = (item.retryCount || 0) + 1;
-          item.retryCount = retries;
-          item.lastError = err?.message || String(err);
-          item.lastAttempt = Date.now();
 
-          if (retries >= MAX_QUEUE_RETRIES) {
-            console.warn(`[PlatePlan Offline Queue] Mutation ${item.id} (${item.type}) failed after ${retries} attempts (${item.lastError}). Moved to dead-letter queue.`);
-            moveToDeadLetterQueue(item, `Exceeded ${MAX_QUEUE_RETRIES} attempts: ${item.lastError}`);
-          } else {
-            console.warn(`[PlatePlan Offline Queue] Mutation ${item.id} (${item.type}) attempt ${retries}/${MAX_QUEUE_RETRIES} failed:`, item.lastError);
-            failed.push(item);
+          const { userId, type, payload } = item;
+          if (!userId || !type || !payload || typeof payload !== "object") {
+            moveToDeadLetterQueue(item, "Missing required fields (userId, type, or payload)");
+            continue;
+          }
+
+          if ((type === "save_metric" || type === "delete_metric") && !payload.metricType) {
+            moveToDeadLetterQueue(item, `Missing payload.metricType for mutation type: ${type}`);
+            continue;
+          }
+
+          // Schema validation: record mutations must have an id
+          if (!payload.id && type !== "save_program" && type !== "save_plateplan") {
+            moveToDeadLetterQueue(item, `Missing payload.id for mutation type: ${type}`);
+            continue;
+          }
+
+          try {
+            if (type === "save_log") {
+              const res = await this.saveExerciseLog(userId, payload, { skipQueue: true });
+              assertSynced(res, "save_log");
+              processed++;
+            } else if (type === "delete_log") {
+              const res = await this.deleteExerciseLog(userId, payload.id, { skipQueue: true });
+              assertSynced(res, "delete_log");
+              processed++;
+            } else if (type === "save_program" || type === "save_plateplan") {
+              const res = await this.saveActiveProgram(userId, payload, { skipQueue: true });
+              assertSynced(res, "save_program");
+              processed++;
+            } else if (type === "save_metric") {
+              const { metricType, ...clean } = payload;
+              const res = await this.saveMetricEntry(userId, metricType, clean, { skipQueue: true });
+              assertSynced(res, "save_metric");
+              processed++;
+            } else if (type === "delete_metric") {
+              const res = await this.deleteMetricEntry(userId, payload.metricType, payload.id, { skipQueue: true });
+              assertSynced(res, "delete_metric");
+              processed++;
+            } else if (type === "save_readiness") {
+              const res = await this.saveMetricEntry(userId, "readiness", payload, { skipQueue: true });
+              assertSynced(res, "save_readiness");
+              processed++;
+            } else if (type === "delete_readiness") {
+              const res = await this.deleteMetricEntry(userId, "readiness", payload.id, { skipQueue: true });
+              assertSynced(res, "delete_readiness");
+              processed++;
+            } else if (type === "save_bodyweight" || type === "save_weight") {
+              const res = await this.saveMetricEntry(userId, "weight", payload, { skipQueue: true });
+              assertSynced(res, "save_weight");
+              processed++;
+            } else if (type === "delete_bodyweight" || type === "delete_weight") {
+              const res = await this.deleteMetricEntry(userId, "weight", payload.id, { skipQueue: true });
+              assertSynced(res, "delete_weight");
+              processed++;
+            } else if (type === "save_sleep") {
+              const res = await this.saveMetricEntry(userId, "sleep", payload, { skipQueue: true });
+              assertSynced(res, "save_sleep");
+              processed++;
+            } else if (type === "delete_sleep") {
+              const res = await this.deleteMetricEntry(userId, "sleep", payload.id, { skipQueue: true });
+              assertSynced(res, "delete_sleep");
+              processed++;
+            } else {
+              moveToDeadLetterQueue(item, `Unrecognized mutation type: ${type}`);
+            }
+          } catch (err) {
+            const msg = err?.message || String(err);
+            const adv = window.HG_PHYSIO_ENGINE?.advanceMutationRetry
+              ? window.HG_PHYSIO_ENGINE.advanceMutationRetry(item, msg, MAX_QUEUE_RETRIES)
+              : { item: { ...item, retryCount: (item.retryCount || 0) + 1, lastError: msg, lastAttempt: Date.now() }, deadLetter: ((item.retryCount || 0) + 1) >= MAX_QUEUE_RETRIES, reason: `Exceeded ${MAX_QUEUE_RETRIES} attempts: ${msg}` };
+
+            if (adv.deadLetter) {
+              console.warn(`[PlatePlan Offline Queue] Mutation ${item.id} (${item.type}) failed after ${adv.item.retryCount} attempts (${msg}). Moved to dead-letter queue.`);
+              moveToDeadLetterQueue(adv.item, adv.reason);
+            } else {
+              console.warn(`[PlatePlan Offline Queue] Mutation ${item.id} (${item.type}) attempt ${adv.item.retryCount}/${MAX_QUEUE_RETRIES} failed:`, msg);
+              failed.push(adv.item);
+            }
           }
         }
-      }
 
-      saveOfflineQueue(failed);
-      isProcessingOfflineQueue = false;
+        // Preserve any mutations enqueued concurrently while this flush was running
+        const concurrent = getOfflineQueue().filter(m => m && !snapshotIds.has(m.id));
+        const mergedQueue = [...failed, ...concurrent];
+        saveOfflineQueue(mergedQueue);
 
-      if (processed > 0) {
-        console.info(`[PlatePlan Offline Queue] Successfully synced ${processed} mutation(s) to Firestore. Remaining: ${failed.length}`);
-        onProgress?.({ processed, remaining: failed.length });
+        const deadLetterCount = getDeadLetterQueue().length;
+        if (processed > 0) {
+          console.info(`[PlatePlan Offline Queue] Successfully synced ${processed} mutation(s). Remaining: ${mergedQueue.length}`);
+          onProgress?.({ processed, remaining: mergedQueue.length, deadLetterCount });
+        }
+        return { processed, remaining: mergedQueue.length, deadLetterCount };
+      } finally {
+        isProcessingOfflineQueue = false;
       }
-      return { processed, remaining: failed.length };
     },
 
     async saveExerciseLog(profileId, log, options = {}) {
@@ -1029,26 +1087,22 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         if (!options.skipQueue) {
           enqueueOfflineMutation(profileId, "save_log", clean);
         }
-        return clean;
+        return { ...clean, localSaved: true, synced: false, queued: !options.skipQueue, error: "Offline" };
       }
 
-      // 3. Online: write to Firestore /users/{userId}/workouts and backwards-compatibility collections
+      // 3. Online: write to Firestore (when enabled) and RTDB
+      let synced = false;
+      let lastError = null;
       const fs = this.getFirestore();
       if (fs) {
         try {
-          // Strict sub-collection: /users/{profileId}/workouts/{id}
           await fs.collection("users").doc(profileId).collection("workouts").doc(String(clean.id)).set(clean, { merge: true });
           await fs.collection("gym_users").doc(profileId).collection("logs").doc(String(clean.id)).set(clean, { merge: true });
           await fs.collection("gym_users").doc(profileId).collection("exercise_logs").doc(String(clean.id)).set(clean, { merge: true }).catch(() => {});
+          synced = true;
         } catch (e) {
-          console.warn("Firestore saveExerciseLog error, enqueuing offline mutation:", e?.message);
-          if (!options.skipQueue) {
-            enqueueOfflineMutation(profileId, "save_log", clean);
-          }
-        }
-      } else {
-        if (!options.skipQueue) {
-          enqueueOfflineMutation(profileId, "save_log", clean);
+          lastError = e?.message || String(e);
+          console.warn("Firestore saveExerciseLog error:", lastError);
         }
       }
 
@@ -1057,10 +1111,23 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         try {
           await rtdb.ref(`gym_users/${profileId}/logs/${clean.id}`).set(clean);
           await rtdb.ref(`gym_users/${profileId}/exercise_logs/${clean.id}`).set(clean).catch(() => {});
-        } catch (e) {}
+          synced = true;
+          lastError = null;
+        } catch (e) {
+          lastError = e?.message || String(e);
+          console.warn("RTDB saveExerciseLog error:", lastError);
+        }
+      } else if (!fs) {
+        lastError = "RTDB unavailable";
       }
 
-      return clean;
+      let queued = false;
+      if (!synced && !options.skipQueue) {
+        enqueueOfflineMutation(profileId, "save_log", clean);
+        queued = true;
+      }
+
+      return { ...clean, localSaved: true, synced, queued, error: lastError };
     },
 
     async deleteExerciseLog(profileId, logId, options = {}) {
@@ -1081,9 +1148,11 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         if (!options.skipQueue) {
           enqueueOfflineMutation(profileId, "delete_log", { id: logId });
         }
-        return;
+        return { localSaved: true, synced: false, queued: !options.skipQueue, error: "Offline" };
       }
 
+      let synced = false;
+      let lastError = null;
       const fs = this.getFirestore();
       if (fs) {
         try {
@@ -1091,26 +1160,40 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
           await fs.collection("workouts").doc(String(logId)).delete().catch(() => {});
           await fs.collection("gym_users").doc(profileId).collection("logs").doc(String(logId)).delete();
           await fs.collection("gym_users").doc(profileId).collection("exercise_logs").doc(String(logId)).delete().catch(() => {});
+          synced = true;
         } catch (e) {
-          if (!options.skipQueue) {
-            enqueueOfflineMutation(profileId, "delete_log", { id: logId });
-          }
+          lastError = e?.message || String(e);
         }
       }
 
       const rtdb = this.getRTDB();
       if (rtdb) {
-        await Promise.allSettled([
+        const settled = await Promise.allSettled([
           rtdb.ref(`gym_users/${profileId}/logs/${logId}`).remove(),
           rtdb.ref(`gym_users/${profileId}/exercise_logs/${logId}`).remove()
         ]);
+        if (settled[0]?.status === "fulfilled") {
+          synced = true;
+          lastError = null;
+        } else {
+          lastError = settled[0]?.reason?.message || "RTDB delete failed";
+        }
+      } else if (!fs) {
+        lastError = "RTDB unavailable";
       }
+
+      let queued = false;
+      if (!synced && !options.skipQueue) {
+        enqueueOfflineMutation(profileId, "delete_log", { id: logId });
+        queued = true;
+      }
+      return { localSaved: true, synced, queued, error: lastError };
     },
 
     async saveMetricEntry(profileId, metricType, entry, options = {}) {
       if (!profileId || !metricType || !entry) return null;
       const type = normalizeMetricType(metricType);
-      const serverTs = (window.firebase?.firestore?.FieldValue?.serverTimestamp
+      const serverTs = (firestoreEnabled() && window.firebase?.firestore?.FieldValue?.serverTimestamp
         ? window.firebase.firestore.FieldValue.serverTimestamp()
         : new Date().toISOString());
 
@@ -1168,13 +1251,25 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         clean = { ...entry, id: String(entry.id || `m_${Date.now()}`), updatedAt: Date.now(), serverTimestamp: serverTs };
       }
 
+      const rtdbClean = (() => {
+        const base = {
+          ...clean,
+          serverTimestamp: typeof clean.serverTimestamp === "string" || typeof clean.serverTimestamp === "number"
+            ? clean.serverTimestamp
+            : new Date().toISOString()
+        };
+        return window.HG_PHYSIO_ENGINE?.stripUndefinedDeep ? window.HG_PHYSIO_ENGINE.stripUndefinedDeep(base) : base;
+      })();
+
       if (!navigator.onLine) {
         if (!options.skipQueue) {
-          enqueueOfflineMutation(profileId, "save_metric", { metricType: type, ...clean });
+          enqueueOfflineMutation(profileId, "save_metric", { metricType: type, ...rtdbClean });
         }
-        return clean;
+        return { ...rtdbClean, localSaved: true, synced: false, queued: !options.skipQueue, error: "Offline" };
       }
 
+      let synced = false;
+      let lastError = null;
       const fs = this.getFirestore();
       if (fs) {
         try {
@@ -1216,15 +1311,10 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
             };
             this.saveMetricEntry(profileId, "sleep", sleepDoc, { skipQueue: true }).catch(() => {});
           }
+          synced = true;
         } catch (e) {
-          console.warn(`Firestore saveMetricEntry error (${type}), enqueuing offline:`, e?.message);
-          if (!options.skipQueue) {
-            enqueueOfflineMutation(profileId, "save_metric", { metricType: type, ...clean });
-          }
-        }
-      } else {
-        if (!options.skipQueue) {
-          enqueueOfflineMutation(profileId, "save_metric", { metricType: type, ...clean });
+          lastError = e?.message || String(e);
+          console.warn(`Firestore saveMetricEntry error (${type}):`, lastError);
         }
       }
 
@@ -1232,12 +1322,25 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
       if (rtdb) {
         try {
           const colName = type === "weight" ? "bodyweight" : type;
-          await rtdb.ref(`gym_users/${profileId}/metrics/${type}/${clean.id}`).set(clean).catch(() => {});
-          await rtdb.ref(`gym_users/${profileId}/${colName}/${clean.id}`).set(clean).catch(() => {});
-        } catch (e) {}
+          await rtdb.ref(`gym_users/${profileId}/metrics/${type}/${rtdbClean.id}`).set(rtdbClean);
+          await rtdb.ref(`gym_users/${profileId}/${colName}/${rtdbClean.id}`).set(rtdbClean).catch(() => {});
+          synced = true;
+          lastError = null;
+        } catch (e) {
+          lastError = e?.message || String(e);
+          console.warn(`RTDB saveMetricEntry error (${type}):`, lastError);
+        }
+      } else if (!fs) {
+        lastError = "RTDB unavailable";
       }
 
-      return clean;
+      let queued = false;
+      if (!synced && !options.skipQueue) {
+        enqueueOfflineMutation(profileId, "save_metric", { metricType: type, ...rtdbClean });
+        queued = true;
+      }
+
+      return { ...rtdbClean, localSaved: true, synced, queued, error: lastError };
     },
 
     async deleteMetricEntry(profileId, metricType, entryId, options = {}) {
@@ -1249,41 +1352,55 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         if (!options.skipQueue) {
           enqueueOfflineMutation(profileId, "delete_metric", { metricType: type, id: strId });
         }
-        return;
+        return { localSaved: true, synced: false, queued: !options.skipQueue, error: "Offline" };
       }
 
+      let synced = false;
+      let lastError = null;
       const fs = this.getFirestore();
       if (fs) {
         try {
           if (type === "weight") {
-            // Delete directly from /users/{profileId}/bodyweight/{id}
             await fs.collection("users").doc(profileId).collection("bodyweight").doc(strId).delete().catch(() => {});
             await fs.collection("gym_users").doc(profileId).collection("bodyweight").doc(strId).delete().catch(() => {});
             await fs.collection("gym_users").doc(profileId).collection("weight").doc(strId).delete().catch(() => {});
             await fs.collection("gym_users").doc(profileId).collection("metrics_weight").doc(strId).delete().catch(() => {});
             await fs.collection("gym_users").doc(profileId).collection("metrics").doc("weight").collection("entries").doc(strId).delete().catch(() => {});
           } else {
-            // Delete from /users/{profileId}/{type}/{id}
             await fs.collection("users").doc(profileId).collection(type).doc(strId).delete().catch(() => {});
             await fs.collection("gym_users").doc(profileId).collection(type).doc(strId).delete().catch(() => {});
             await fs.collection("gym_users").doc(profileId).collection(`metrics_${type}`).doc(strId).delete().catch(() => {});
             await fs.collection("gym_users").doc(profileId).collection("metrics").doc(type).collection("entries").doc(strId).delete().catch(() => {});
           }
+          synced = true;
         } catch (e) {
-          if (!options.skipQueue) {
-            enqueueOfflineMutation(profileId, "delete_metric", { metricType: type, id: strId });
-          }
+          lastError = e?.message || String(e);
         }
       }
 
       const rtdb = this.getRTDB();
       if (rtdb) {
         const colName = type === "weight" ? "bodyweight" : type;
-        await Promise.allSettled([
+        const settled = await Promise.allSettled([
           rtdb.ref(`gym_users/${profileId}/metrics/${type}/${strId}`).remove(),
           rtdb.ref(`gym_users/${profileId}/${colName}/${strId}`).remove()
         ]);
+        if (settled[0]?.status === "fulfilled") {
+          synced = true;
+          lastError = null;
+        } else {
+          lastError = settled[0]?.reason?.message || "RTDB metric delete failed";
+        }
+      } else if (!fs) {
+        lastError = "RTDB unavailable";
       }
+
+      let queued = false;
+      if (!synced && !options.skipQueue) {
+        enqueueOfflineMutation(profileId, "delete_metric", { metricType: type, id: strId });
+        queued = true;
+      }
+      return { localSaved: true, synced, queued, error: lastError };
     },
 
     async saveReadinessLog(profileId, log, options = {}) {
@@ -1375,24 +1492,21 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         if (!options.skipQueue) {
           enqueueOfflineMutation(profileId, "save_program", payload);
         }
-        return payload;
+        return { ...payload, localSaved: true, synced: false, queued: !options.skipQueue, error: "Offline" };
       }
 
       // 3. Online: write to active_program and plateplan
+      let synced = false;
+      let lastError = null;
       const fs = this.getFirestore();
       if (fs) {
         try {
           await fs.collection("gym_users").doc(profileId).collection("active_program").doc("current").set(payload, { merge: true });
           await fs.collection("gym_users").doc(profileId).collection("plateplan").doc("current").set(payload, { merge: true }).catch(() => {});
+          synced = true;
         } catch (e) {
-          console.warn("Firestore saveActiveProgram error, enqueuing:", e?.message);
-          if (!options.skipQueue) {
-            enqueueOfflineMutation(profileId, "save_program", payload);
-          }
-        }
-      } else {
-        if (!options.skipQueue) {
-          enqueueOfflineMutation(profileId, "save_program", payload);
+          lastError = e?.message || String(e);
+          console.warn("Firestore saveActiveProgram error:", lastError);
         }
       }
 
@@ -1400,16 +1514,37 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
       if (endpoints.length > 0) {
         try {
           if (window.HG_PHYSIO_ENGINE?.dispatchDualPathProgramWrite) {
-            await window.HG_PHYSIO_ENGINE.dispatchDualPathProgramWrite(payload, endpoints);
+            const res = await window.HG_PHYSIO_ENGINE.dispatchDualPathProgramWrite(payload, endpoints);
+            if (res && res.allFailed) {
+              lastError = (res.failed || []).map(f => f.error).filter(Boolean).join("; ") || "Dual-path RTDB write failed";
+            } else if (res && (res.succeeded || []).length > 0) {
+              synced = true;
+              lastError = null;
+            }
           } else {
-            await Promise.allSettled(endpoints.map(ep => ep.write(payload)));
+            const settled = await Promise.allSettled(endpoints.map(ep => ep.write(payload)));
+            if (settled.some(r => r.status === "fulfilled")) {
+              synced = true;
+              lastError = null;
+            } else {
+              lastError = settled[0]?.reason?.message || "RTDB write failed";
+            }
           }
         } catch (e) {
-          console.warn("[PlatePlan RTDB saveActiveProgram]", e?.message);
+          lastError = e?.message || String(e);
+          console.warn("[PlatePlan RTDB saveActiveProgram]", lastError);
         }
+      } else if (!fs) {
+        lastError = "RTDB endpoints unavailable";
       }
 
-      return payload;
+      let queued = false;
+      if (!synced && !options.skipQueue) {
+        enqueueOfflineMutation(profileId, "save_program", payload);
+        queued = true;
+      }
+
+      return { ...payload, localSaved: true, synced, queued, error: lastError };
     },
 
     async runDiagnostics(profileId = "elliott") {
@@ -1815,12 +1950,15 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         }
       }
 
+      // 1. Process any pending offline mutations first (RTDB or Firestore)
+      try {
+        await this.processOfflineQueue();
+      } catch (e) {}
+
       const fs = this.getFirestore();
       if (!fs) return loadDecoupledProfile(userId);
 
       try {
-        // 1. Process any pending offline mutations first
-        await this.processOfflineQueue();
 
         // 2. Fetch remote documents including health metric collections
         const [
@@ -3060,7 +3198,11 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         notes: "",
         timestamp: Date.now()
       };
-      GymCloudEngine.saveReadinessLog(personId, entry);
+      GymCloudEngine.saveReadinessLog(personId, entry).then(res => {
+        showToast(formatSyncToast("Readiness saved", res));
+      }).catch(() => {
+        showToast("Readiness saved locally · Retry pending");
+      });
       const nextRecords = [...records.filter(item => item.date !== today), entry].sort((a, b) => a.date.localeCompare(b.date));
       storageSet(key, nextRecords);
       syncLegacyStorage(personId, { readinessLogs: nextRecords });
@@ -3068,7 +3210,6 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         updateData(personId, cur => ({ ...cur, readinessLogs: nextRecords }));
       }
       setOpen(false);
-      showToast("Readiness saved");
     }
 
     const formatSleepSummary = (item) => {
@@ -3244,14 +3385,17 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         timestamp: Date.now()
       };
       const isPr = I.ye(data.logs, exercise.id, entry);
-      GymCloudEngine.saveExerciseLog(personId, entry);
+      GymCloudEngine.saveExerciseLog(personId, entry).then(res => {
+        showToast(formatSyncToast("Saved", res, isPr ? "New PR!" : ""));
+      }).catch(() => {
+        showToast(formatSyncToast("Saved", { queued: true }, isPr ? "New PR!" : ""));
+      });
       updateData(personId, current => ({
         ...current,
         logs: sameDay
           ? current.logs.map(log => log.id === sameDay.id ? entry : log)
           : [...current.logs, entry],
       }));
-      showToast(isPr ? "New PR! Exercise saved" : "Exercise saved");
       onSaved();
     }
 
@@ -3392,14 +3536,17 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         notes: notes.trim(),
         timestamp: Date.now()
       };
-      GymCloudEngine.saveExerciseLog(personId, entry);
+      GymCloudEngine.saveExerciseLog(personId, entry).then(res => {
+        showToast(formatSyncToast("Saved", res, "Run"));
+      }).catch(() => {
+        showToast("Run · Saved locally · Retry pending");
+      });
       updateData(personId, current => ({
         ...current,
         logs: sameDay
           ? current.logs.map(log => log.id === sameDay.id ? entry : log)
           : [...current.logs, entry],
       }));
-      showToast("Run saved");
       onSaved();
     }
 
@@ -3941,12 +4088,15 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
           timestamp: Date.now()
         };
       }
-      GymCloudEngine.saveExerciseLog(personId, entry);
+      GymCloudEngine.saveExerciseLog(personId, entry).then(res => {
+        showToast(formatSyncToast(initialLog ? "Updated" : "Saved", res));
+      }).catch(() => {
+        showToast(formatSyncToast(initialLog ? "Updated" : "Saved", { queued: true }));
+      });
       updateData(personId, current => ({
         ...current,
         logs: initialLog ? current.logs.map(log => log.id === initialLog.id ? entry : log) : [...current.logs, entry],
       }));
-      showToast(initialLog ? "Entry updated" : "Entry added");
       onClose();
     }
 
@@ -4019,10 +4169,10 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         updateData(personId, current => ({ ...current, logs: (current?.logs || []).filter(item => item.id !== log.id) }));
       }
       try {
-        await GymCloudEngine.deleteExerciseLog(personId, log.id);
-        showToast("Entry deleted");
+        const res = await GymCloudEngine.deleteExerciseLog(personId, log.id);
+        showToast(formatSyncToast("Deleted", res));
       } catch (err) {
-        showToast("Deleted locally");
+        showToast("Deleted locally · Retry pending");
       }
     }
 
@@ -4546,10 +4696,10 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         updateData(personId, cur => ({ ...cur, bodyWeightLogs: next }));
       }
       try {
-        await GymCloudEngine.saveMetricEntry(personId, "weight", entry);
-        showToast("Body weight logged to Firestore");
+        const res = await GymCloudEngine.saveMetricEntry(personId, "weight", entry);
+        showToast(formatSyncToast("Saved", res, "Body weight"));
       } catch (err) {
-        showToast("Body weight saved locally (will sync when online)");
+        showToast("Body weight · Saved locally · Retry pending");
       }
       setWeightVal("");
       setWeightNote("");
@@ -4562,11 +4712,11 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         updateData(personId, cur => ({ ...cur, bodyWeightLogs: next }));
       }
       try {
-        await GymCloudEngine.deleteMetricEntry(personId, "weight", id);
-        showToast("Weight entry deleted from Firestore");
+        const res = await GymCloudEngine.deleteMetricEntry(personId, "weight", id);
+        showToast(formatSyncToast("Deleted", res, "Weight entry"));
       } catch (err) {
         console.warn("Delete weight error:", err);
-        showToast("Deleted locally");
+        showToast("Weight entry · Deleted locally · Retry pending");
       }
     }
 
@@ -4604,13 +4754,17 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         updateData(personId, cur => ({ ...cur, readinessLogs: nextReadiness, sleepLogs: nextSleep }));
       }
       try {
-        await Promise.all([
+        const [rRes, sRes] = await Promise.all([
           GymCloudEngine.saveMetricEntry(personId, "readiness", entry),
           GymCloudEngine.saveMetricEntry(personId, "sleep", sleepEntry)
         ]);
-        showToast("Readiness check-in logged to Firestore");
+        const combined = {
+          synced: Boolean(rRes?.synced && sRes?.synced),
+          queued: Boolean(rRes?.queued || sRes?.queued)
+        };
+        showToast(formatSyncToast("Saved", combined, "Check-in"));
       } catch (err) {
-        showToast("Check-in saved locally (will sync when online)");
+        showToast("Check-in · Saved locally · Retry pending");
       }
       setReadinessNote("");
     }
@@ -4620,11 +4774,11 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         updateData(personId, cur => ({ ...cur, [listKey]: (cur?.[listKey] || []).filter(item => item.id !== id) }));
       }
       try {
-        await GymCloudEngine.deleteMetricEntry(personId, metricType, id);
-        showToast(`${label} entry deleted from Firestore`);
+        const res = await GymCloudEngine.deleteMetricEntry(personId, metricType, id);
+        showToast(formatSyncToast("Deleted", res, label));
       } catch (err) {
         console.warn(`Delete ${metricType} error:`, err);
-        showToast("Deleted locally");
+        showToast(`${label} · Deleted locally · Retry pending`);
       }
     }
 
@@ -5203,11 +5357,13 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         }));
       }
       try {
-        await Promise.allSettled(idsToDelete.map(docId => GymCloudEngine.deleteExerciseLog(personId, docId)));
-        if (showToast) showToast("Exercise session deleted");
+        const settled = await Promise.allSettled(idsToDelete.map(docId => GymCloudEngine.deleteExerciseLog(personId, docId)));
+        const allSynced = settled.every(r => r.status === "fulfilled" && r.value?.synced !== false);
+        const anyQueued = settled.some(r => r.status === "fulfilled" && r.value?.queued);
+        if (showToast) showToast(formatSyncToast("Deleted", { synced: allSynced, queued: anyQueued }));
       } catch (err) {
         console.warn("Delete error:", err);
-        if (showToast) showToast("Deleted locally");
+        if (showToast) showToast("Deleted locally · Retry pending");
       }
     }
 
@@ -7309,11 +7465,36 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
     );
   }
 
-  function SyncDiagnosticsModal({ personId, store, updateData, onClose, showToast }) {
+  function SyncDiagnosticsModal({ personId, store, queueCount = 0, deadLetterCount = 0, updateData, onClose, showToast }) {
     const [diag, setDiag] = useState(null);
     const [loading, setLoading] = useState(true);
     const [actionMsg, setActionMsg] = useState(null);
     const [busy, setBusy] = useState(false);
+
+    const handleRetryQueue = async () => {
+      setBusy(true);
+      setActionMsg({ type: "info", text: "Retrying queued & failed mutations..." });
+      try {
+        const requeued = PlatePlanSyncEngine.requeueDeadLetterItems();
+        const res = await PlatePlanSyncEngine.processOfflineQueue();
+        if (res.busy) {
+          setActionMsg({ type: "info", text: "⏳ A sync flush is already in progress; try refreshing in a moment." });
+        } else if (res.remaining === 0 && (res.deadLetterCount ?? 0) === 0) {
+          setActionMsg({ type: "success", text: `✅ Synced ${res.processed} queued change(s) to RTDB.` });
+          showToast?.(`Synced ${res.processed} queued change(s) to cloud`);
+        } else {
+          setActionMsg({
+            type: "error",
+            text: `⚠️ Synced ${res.processed}; ${res.remaining} still pending, ${res.deadLetterCount ?? 0} failed (${requeued} retried from DLQ).`
+          });
+        }
+        await loadData();
+      } catch (err) {
+        setActionMsg({ type: "error", text: "Retry failed: " + (err?.message || String(err)) });
+      } finally {
+        setBusy(false);
+      }
+    };
 
     const loadData = useCallback(async () => {
       setLoading(true);
@@ -7574,7 +7755,13 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
               style: { flex: 1, minWidth: 200 }
             }, busy ? "Working…" : "📥 Force Pull from Cloud into Device")
           ),
-          h("div", { style: { display: "flex", gap: 8 } },
+          h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+            (queueCount > 0 || deadLetterCount > 0) && h(Button, {
+              primary: true,
+              disabled: busy || loading,
+              onClick: handleRetryQueue,
+              style: { flex: 1, minWidth: 160 }
+            }, busy ? "Retrying…" : `🔁 Retry Sync (${queueCount} queued, ${deadLetterCount} failed)`),
             h(Button, {
               disabled: busy || loading,
               onClick: loadData,
@@ -7591,23 +7778,17 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
     );
   }
 
-  function Header({ personId, setPersonId, syncStatus, queueCount = 0, onSettings, onOpenDiagnostics }) {
+  function Header({ personId, setPersonId, syncStatus, queueCount = 0, deadLetterCount = 0, onSettings, onOpenDiagnostics }) {
     const isOnline = typeof navigator !== "undefined" ? navigator.onLine : true;
-    const statusText = !isOnline
-      ? (queueCount > 0 ? `Offline (${queueCount} queued)` : "Offline")
-      : (syncStatus === "synced"
-          ? (queueCount > 0 ? `Syncing (${queueCount})…` : "Cloud Synced")
-          : syncStatus === "syncing"
-            ? "Syncing…"
-            : syncStatus === "connecting"
-              ? "Connecting…"
-              : "Local cache");
-
-    const statusDotColor = !isOnline
-      ? "#f59e0b"
-      : syncStatus === "synced" && queueCount === 0
-        ? "#10b981"
-        : "#3b82f6";
+    const receipt = (typeof HG_PHYSIO_ENGINE !== "undefined" && typeof HG_PHYSIO_ENGINE.deriveSyncReceiptState === "function")
+      ? HG_PHYSIO_ENGINE.deriveSyncReceiptState({ isOnline, syncStatus, queueCount, deadLetterCount })
+      : {
+          statusText: !isOnline ? (queueCount > 0 ? `Offline (${queueCount} queued)` : "Offline") : (syncStatus === "synced" ? "Cloud Synced" : "Local cache"),
+          dotColor: !isOnline ? "#f59e0b" : (syncStatus === "synced" && queueCount === 0 ? "#10b981" : "#3b82f6"),
+          glow: isOnline && syncStatus === "synced" && queueCount === 0
+        };
+    const statusText = receipt.statusText;
+    const statusDotColor = receipt.dotColor;
 
     return h("header", { className: "hg-header" },
       h("div", {
@@ -7624,7 +7805,7 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
               borderRadius: "50%",
               background: statusDotColor,
               display: "inline-block",
-              boxShadow: syncStatus === "synced" ? "0 0 6px rgba(16,185,129,0.5)" : "none"
+              boxShadow: receipt.glow ? "0 0 6px rgba(16,185,129,0.5)" : "none"
             }
           }),
           statusText
@@ -7700,6 +7881,7 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
     const [syncStatus, setSyncStatus] = useState(pin ? "connecting" : "local-only");
     const [active, setActiveState] = useState(() => loadActive(getInitialActiveProfile()));
     const [queueCount, setQueueCount] = useState(() => PlatePlanSyncEngine.getOfflineQueue().length);
+    const [deadLetterCount, setDeadLetterCount] = useState(() => PlatePlanSyncEngine.getDeadLetterQueue().length);
     const toastTimer = useRef(null);
 
     const showToast = useCallback(message => {
@@ -7711,6 +7893,10 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
     useEffect(() => {
       const handleStorageUpdate = (e) => {
         const k = e?.detail?.key || e?.key;
+        if (k === QUEUE_STORAGE_KEY || k === DEAD_LETTER_QUEUE_KEY || !k) {
+          setQueueCount(PlatePlanSyncEngine.getOfflineQueue().length);
+          setDeadLetterCount(PlatePlanSyncEngine.getDeadLetterQueue().length);
+        }
         if (k && !k.includes("elliott") && !k.includes("chloe") && !k.includes("plateplan") && !k.includes("hg_")) {
           return;
         }
@@ -7745,6 +7931,7 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         }));
         if (active) {
           setQueueCount(PlatePlanSyncEngine.getOfflineQueue().length);
+          setDeadLetterCount(PlatePlanSyncEngine.getDeadLetterQueue().length);
         }
       };
       syncProfiles();
@@ -7753,42 +7940,57 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
 
     // Offline Fallback, Mutation Queue Processor & Connectivity Watcher
     useEffect(() => {
-      const handleOnline = async () => {
+      const flushNow = async () => {
+        if (!navigator.onLine || PlatePlanSyncEngine.getOfflineQueue().length === 0) return;
         setSyncStatus("syncing");
-        const res = await PlatePlanSyncEngine.processOfflineQueue();
-        setQueueCount(res.remaining);
-        if (res.processed > 0) {
-          showToast(`Auto-synced ${res.processed} offline workout(s) to cloud`);
+        try {
+          const res = await PlatePlanSyncEngine.processOfflineQueue();
+          if (res.busy) return;
+          setQueueCount(res.remaining);
+          setDeadLetterCount(res.deadLetterCount ?? PlatePlanSyncEngine.getDeadLetterQueue().length);
+          if (res.processed > 0) {
+            showToast(`Auto-synced ${res.processed} queued change(s) to cloud`);
+          }
+          if (res.remaining === 0 && (res.deadLetterCount ?? 0) === 0) {
+            setSyncStatus("synced");
+          } else {
+            setSyncStatus("local-only");
+          }
+        } catch (err) {
+          console.warn("[PlatePlan Offline Queue] flushNow error:", err);
+          setSyncStatus("local-only");
         }
-        const reconciled = await PlatePlanSyncEngine.syncPlatePlanWithFirestore(personId);
-        if (reconciled) {
-          setStore(current => ({ ...current, [personId]: reconciled }));
+      };
+
+      const handleOnline = async () => {
+        await flushNow();
+        try {
+          const reconciled = await PlatePlanSyncEngine.syncPlatePlanWithFirestore(personId);
+          if (reconciled) {
+            setStore(current => ({ ...current, [personId]: reconciled }));
+          }
+        } catch (err) {
+          console.warn("[PlatePlan Sync] handleOnline reconcile error:", err);
         }
-        setSyncStatus("synced");
       };
 
       const handleOffline = () => {
         setSyncStatus("offline");
         setQueueCount(PlatePlanSyncEngine.getOfflineQueue().length);
+        setDeadLetterCount(PlatePlanSyncEngine.getDeadLetterQueue().length);
       };
 
       window.addEventListener("online", handleOnline);
       window.addEventListener("offline", handleOffline);
+      window.addEventListener("focus", flushNow);
 
       // Periodic offline queue check every 15s when online
-      const interval = setInterval(async () => {
-        if (navigator.onLine && PlatePlanSyncEngine.getOfflineQueue().length > 0) {
-          const res = await PlatePlanSyncEngine.processOfflineQueue();
-          setQueueCount(res.remaining);
-          if (res.processed > 0) {
-            showToast(`Auto-synced ${res.processed} offline workout(s) to cloud`);
-          }
-        }
-      }, 15000);
+      const interval = setInterval(flushNow, 15000);
 
       return () => {
         window.removeEventListener("online", handleOnline);
         window.removeEventListener("offline", handleOffline);
+        window.removeEventListener("focus", flushNow);
         clearInterval(interval);
       };
     }, [personId, showToast]);
@@ -8068,6 +8270,7 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
           setPersonId,
           syncStatus: pin ? syncStatus : "local-only",
           queueCount,
+          deadLetterCount,
           onSettings: () => setSettingsOpen(true),
           onOpenDiagnostics: () => setDiagnosticsOpen(true)
         }),
@@ -8087,6 +8290,8 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
       diagnosticsOpen && h(SyncDiagnosticsModal, {
         personId,
         store,
+        queueCount,
+        deadLetterCount,
         updateData,
         onClose: () => setDiagnosticsOpen(false),
         showToast,
