@@ -1229,6 +1229,227 @@ export const HG_PHYSIO_ENGINE = {
       plateBreakdown,
       plates
     };
+  },
+
+  /**
+   * Compute true session tonnage from individual sets:
+   * - Weighted: sum(set.weight * set.reps) across sets with positive weight & reps
+   * - Bodyweight: sum(set.reps)
+   */
+  computeSessionTonnage(sets, isBodyweight = false) {
+    if (!Array.isArray(sets) || sets.length === 0) return 0;
+    if (isBodyweight) {
+      return sets.reduce((sum, s) => sum + Math.max(0, Number(s?.reps) || 0), 0);
+    }
+    const raw = sets.reduce((sum, s) => {
+      const w = Number(s?.weight);
+      const r = Number(s?.reps);
+      if (Number.isFinite(w) && w > 0 && Number.isFinite(r) && r > 0) {
+        return sum + w * r;
+      }
+      return sum;
+    }, 0);
+    return Math.round(raw * 10) / 10;
+  },
+
+  /**
+   * Resolve canonical exercise history across flat and legacy nested-set logs,
+   * matching by exerciseId first (regardless of sessionId) with normalizedName fallback.
+   */
+  resolveExerciseHistory(profileData, exercise, options = {}) {
+    const rawLogs = Array.isArray(profileData) ? profileData : (profileData?.logs || []);
+    const excludeId = options.excludeId != null ? String(options.excludeId) : null;
+    const limit = Number.isInteger(options.limit) && options.limit > 0 ? options.limit : 3;
+
+    const targetId = exercise?.id || "";
+    const targetName = exercise?.name || "";
+    const flat = this.flattenAllLogs(rawLogs).filter(entry => {
+      if (excludeId && String(entry.sourceId || entry.id) === excludeId) return false;
+      return this.matchesExercise(entry, targetId, targetName);
+    });
+
+    const byDate = new Map();
+    flat.forEach(entry => {
+      const date = entry.date || "";
+      if (!date) return;
+      if (!byDate.has(date)) {
+        byDate.set(date, {
+          date,
+          sets: [],
+          feeling: null,
+          rpe: null,
+          notes: [],
+          docIds: new Set()
+        });
+      }
+      const bucket = byDate.get(date);
+      if (entry.sourceId != null) bucket.docIds.add(String(entry.sourceId));
+      const setCount = entry.isExplicitSet ? 1 : Math.max(1, Number(entry.sets) || 1);
+      const weightVal = entry.weight != null && Number.isFinite(Number(entry.weight)) ? Number(entry.weight) : 0;
+      const repsVal = Number.isFinite(Number(entry.reps)) ? Number(entry.reps) : 0;
+      for (let i = 0; i < setCount; i++) {
+        bucket.sets.push({ weight: weightVal, reps: repsVal });
+      }
+      if (!bucket.feeling && entry.feeling) bucket.feeling = entry.feeling;
+      if (bucket.rpe == null && entry.rpe != null) bucket.rpe = entry.rpe;
+      if (entry.notes && !bucket.notes.includes(entry.notes)) bucket.notes.push(entry.notes);
+    });
+
+    const calc1RM = (w, r) => {
+      if (!(w > 0) || !(r > 0)) return 0;
+      if (r === 1) return Math.round(w * 10) / 10;
+      const capped = Math.min(r, 36);
+      return Math.round((w * (36 / (37 - capped))) * 10) / 10;
+    };
+
+    const sessions = Array.from(byDate.values())
+      .sort((a, b) => b.date.localeCompare(a.date))
+      .map(sess => {
+        const totalSets = sess.sets.length;
+        const totalReps = sess.sets.reduce((sum, s) => sum + s.reps, 0);
+        const maxWeight = sess.sets.length ? Math.max(0, ...sess.sets.map(s => s.weight)) : 0;
+        const isBodyweight = maxWeight === 0;
+        const volume = this.computeSessionTonnage(sess.sets, isBodyweight);
+        const max1RM = sess.sets.length ? Math.max(0, ...sess.sets.map(s => calc1RM(s.weight, s.reps))) : 0;
+        const firstSet = sess.sets[0] || { weight: 0, reps: 0 };
+        return {
+          date: sess.date,
+          sets: sess.sets,
+          totalSets,
+          totalReps,
+          maxWeight,
+          isBodyweight,
+          volume,
+          max1RM,
+          feeling: sess.feeling,
+          rpe: sess.rpe,
+          notes: sess.notes,
+          docIds: Array.from(sess.docIds),
+          representative: {
+            date: sess.date,
+            weight: isBodyweight ? null : maxWeight,
+            sets: totalSets,
+            reps: firstSet.reps,
+            feeling: sess.feeling,
+            rpe: sess.rpe,
+            notes: sess.notes.join(" · ")
+          }
+        };
+      });
+
+    let allTimePr = null;
+    sessions.forEach(sess => {
+      if (!allTimePr) {
+        allTimePr = {
+          maxWeight: sess.maxWeight,
+          max1RM: sess.max1RM,
+          maxReps: sess.sets.length ? Math.max(0, ...sess.sets.map(s => s.reps)) : 0,
+          date: sess.date
+        };
+        return;
+      }
+      const sessMaxReps = sess.sets.length ? Math.max(0, ...sess.sets.map(s => s.reps)) : 0;
+      if (sess.maxWeight > allTimePr.maxWeight || (sess.maxWeight === allTimePr.maxWeight && sess.max1RM > allTimePr.max1RM)) {
+        allTimePr.maxWeight = sess.maxWeight;
+        allTimePr.max1RM = sess.max1RM;
+        allTimePr.date = sess.date;
+      } else if (sess.maxWeight === 0 && allTimePr.maxWeight === 0 && sessMaxReps > allTimePr.maxReps) {
+        allTimePr.maxReps = sessMaxReps;
+        allTimePr.date = sess.date;
+      }
+    });
+
+    return {
+      sessions,
+      recentSessions: sessions.slice(0, limit),
+      latest: sessions[0] || null,
+      allTimePr
+    };
+  },
+
+  /**
+   * Group strength and run logs by canonical exerciseId (with normalizedName fallback
+   * for legacy ID-less logs) so renaming an exercise keeps one continuous curve.
+   */
+  groupProgressLogsByExercise(rawLogs, programSessions = []) {
+    const idToExercise = new Map();
+    const normToExerciseId = new Map();
+    const runSessionNames = new Map();
+
+    (Array.isArray(programSessions) ? programSessions : []).forEach(sess => {
+      if (!sess) return;
+      if (sess.type === "run") {
+        runSessionNames.set(sess.id, sess.name || "Run");
+      }
+      (sess.groups || []).forEach(g => {
+        (g.exercises || []).forEach(ex => {
+          if (!ex?.id) return;
+          idToExercise.set(ex.id, ex);
+          const norm = this.normalizeName(ex.name);
+          if (norm && !normToExerciseId.has(norm)) {
+            normToExerciseId.set(norm, ex.id);
+          }
+        });
+      });
+    });
+
+    const groups = new Map();
+
+    // 1. Strength logs via flattenAllLogs
+    const flatStrength = this.flattenAllLogs(rawLogs);
+    flatStrength.forEach(entry => {
+      const norm = entry.normalizedName || this.normalizeName(entry.exerciseName);
+      const canonicalId = entry.exerciseId || normToExerciseId.get(norm) || null;
+      const key = canonicalId ? `ex:${canonicalId}` : `name:${norm || "unknown"}`;
+      const activeExercise = canonicalId ? idToExercise.get(canonicalId) : null;
+      const canonicalName = activeExercise?.name || entry.exerciseName || "Exercise";
+
+      if (!groups.has(key)) {
+        groups.set(key, {
+          key,
+          canonicalId,
+          canonicalName,
+          type: "exercise",
+          entries: []
+        });
+      }
+      groups.get(key).entries.push(entry);
+    });
+
+    // 2. Run logs
+    (Array.isArray(rawLogs) ? rawLogs : []).forEach(log => {
+      if (!log || (log.type !== "run" && log.sessionId !== "run")) return;
+      if (!log.date) return;
+      const runId = log.sessionId || log.exerciseId || "run";
+      const key = `run:${runId}`;
+      const canonicalName = runSessionNames.get(runId) || log.exerciseName || "Run";
+      const dist = Number(log.distance);
+      const dur = Number(log.duration);
+      const pace = (Number.isFinite(dist) && dist > 0 && Number.isFinite(dur) && dur > 0)
+        ? Math.round((dur / dist) * 100) / 100
+        : null;
+
+      if (!groups.has(key)) {
+        groups.set(key, {
+          key,
+          canonicalId: runId,
+          canonicalName,
+          type: "run",
+          entries: []
+        });
+      }
+      groups.get(key).entries.push({
+        sourceId: log.id != null ? String(log.id) : `${log.date}-run`,
+        date: log.date,
+        distance: Number.isFinite(dist) ? dist : 0,
+        duration: Number.isFinite(dur) ? dur : 0,
+        paceMinPerKm: pace,
+        effort: log.effort || "",
+        notes: log.notes || ""
+      });
+    });
+
+    return Array.from(groups.values()).sort((a, b) => a.canonicalName.localeCompare(b.canonicalName));
   }
 };
 

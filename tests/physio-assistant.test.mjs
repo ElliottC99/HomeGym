@@ -1030,4 +1030,62 @@ test("U33: sanitizeWeekOverrides preserves same-week overrides across PlanView e
   assert.deepEqual(pruned, { "2026-12-14": { e_upper: "Thu" } });
 });
 
+test("U34: computeSessionTonnage sums true per-set weight * reps rather than totalReps * maxWeight", () => {
+  const mixedSets = [
+    { weight: 40, reps: 10 }, // 400
+    { weight: 50, reps: 8 },  // 400
+    { weight: 60, reps: 6 }   // 360
+  ];
+  assert.equal(HG_PHYSIO_ENGINE.computeSessionTonnage(mixedSets, false), 1160);
+  // Bodyweight sums reps only
+  const bwSets = [{ weight: 0, reps: 12 }, { weight: null, reps: 10 }];
+  assert.equal(HG_PHYSIO_ENGINE.computeSessionTonnage(bwSets, true), 22);
+});
+
+test("U35: resolveExerciseHistory resolves cross-session flat and nested logs with Last-3 and All-time PR", () => {
+  const profileData = {
+    logs: [
+      { id: "l1", type: "exercise", sessionId: "day1", exerciseId: "ex_squat", exerciseName: "Goblet Squat", date: "2026-11-01", weight: 20, sets: 3, reps: 10 },
+      { id: "l2", type: "exercise", sessionId: "day2", exerciseId: "ex_squat", exerciseName: "Goblet Squat", date: "2026-11-10", weight: 25, sets: 3, reps: 8 },
+      { id: "l3", type: "exercise", sessionId: "day2", exerciseName: "Goblet Squat", date: "2026-11-20", sets: [{ weight: 22.5, reps: 10 }, { weight: 27.5, reps: 8 }] },
+      { id: "l4", type: "exercise", sessionId: "day3", exerciseId: "ex_squat", exerciseName: "Goblet Squat", date: "2026-12-01", weight: 25, sets: 3, reps: 10 },
+      { id: "l_today", type: "exercise", sessionId: "day3", exerciseId: "ex_squat", exerciseName: "Goblet Squat", date: "2026-12-10", weight: 30, sets: 3, reps: 8 }
+    ]
+  };
+  const res = HG_PHYSIO_ENGINE.resolveExerciseHistory(profileData, { id: "ex_squat", name: "Goblet Squat" }, { excludeId: "l_today", limit: 3 });
+  assert.equal(res.sessions.length, 4);
+  assert.equal(res.recentSessions.length, 3);
+  assert.deepEqual(res.recentSessions.map(s => s.date), ["2026-12-01", "2026-11-20", "2026-11-10"]);
+  assert.equal(res.latest.date, "2026-12-01");
+  assert.equal(res.allTimePr.maxWeight, 27.5);
+  assert.equal(res.allTimePr.date, "2026-11-20");
+});
+
+test("U36: groupProgressLogsByExercise keeps renamed exercises under canonical exerciseId and includes runs", () => {
+  const sessions = [
+    {
+      id: "s1",
+      name: "Lower",
+      groups: [{ exercises: [{ id: "ex_rdl", name: "Romanian Deadlift (Barbell)" }] }]
+    },
+    { id: "s_run", type: "run", name: "5km Tempo Run" }
+  ];
+  const logs = [
+    { id: "a1", type: "exercise", exerciseId: "ex_rdl", exerciseName: "Barbell RDL", date: "2026-11-05", weight: 60, sets: 3, reps: 8 },
+    { id: "a2", type: "exercise", exerciseId: "ex_rdl", exerciseName: "Romanian Deadlift (Barbell)", date: "2026-11-19", weight: 65, sets: 3, reps: 8 },
+    { id: "r1", type: "run", sessionId: "s_run", exerciseName: "5km Tempo Run", date: "2026-11-21", distance: 5, duration: 25, effort: "moderate" }
+  ];
+  const groups = HG_PHYSIO_ENGINE.groupProgressLogsByExercise(logs, sessions);
+  const rdlGroup = groups.find(g => g.canonicalId === "ex_rdl");
+  assert.ok(rdlGroup);
+  assert.equal(rdlGroup.canonicalName, "Romanian Deadlift (Barbell)");
+  assert.equal(rdlGroup.entries.length, 2);
+
+  const runGroup = groups.find(g => g.type === "run");
+  assert.ok(runGroup);
+  assert.equal(runGroup.canonicalName, "5km Tempo Run");
+  assert.equal(runGroup.entries[0].paceMinPerKm, 5);
+});
+
+
 

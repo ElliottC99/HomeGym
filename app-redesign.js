@@ -3183,9 +3183,14 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
       log.type === "exercise" && log.sessionId === session.id &&
       log.exerciseId === exercise.id && log.date === date
     );
-    const previous = [...logsList].filter(log =>
+    const history = typeof HG_PHYSIO_ENGINE !== "undefined" && typeof HG_PHYSIO_ENGINE.resolveExerciseHistory === "function"
+      ? HG_PHYSIO_ENGINE.resolveExerciseHistory(data, exercise, { excludeId: sameDay?.id, limit: 3 })
+      : null;
+    const previous = history?.latest?.representative || [...logsList].filter(log =>
       log.type === "exercise" && log.exerciseId === exercise.id && log.id !== sameDay?.id
     ).sort((a, b) => b.date.localeCompare(a.date))[0];
+    const recentSessions = history?.recentSessions || [];
+    const allTimePr = history?.allTimePr || null;
     const prescribed = parsePrescription(exercise.setsReps);
 
     const recommendation = getExerciseRecommendation({ exercise, data, weekInfo, personId });
@@ -3296,13 +3301,34 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
           )
         )
       ),
-      previous && h("div", { className: "hg-previous" },
-        h("strong", null, "Previous performance"),
-        h("div", null,
-          `${previous.date} · ${previous.weight != null ? I.je(previous.weight, exercise.weightMode === "perSide") + " · " : ""}${previous.sets} × ${previous.reps}${exercise.metric === "seconds" ? " sec" : ""}`,
-          previous.feeling ? ` · ${FEELING_LABELS[previous.feeling] || previous.feeling}` :
-            previous.rpe != null ? ` · RPE ${previous.rpe}` : ""
-        )
+      (recentSessions.length > 0 || previous) && h("div", { className: "hg-previous" },
+        h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 4 } },
+          h("strong", null, recentSessions.length > 1 ? `Last ${recentSessions.length} sessions` : "Previous performance"),
+          allTimePr && (allTimePr.maxWeight > 0 || allTimePr.maxReps > 0) && h("span", {
+            className: "hg-badge",
+            style: { fontSize: 11, fontWeight: 700, padding: "2px 8px", borderRadius: 999, background: "var(--hg-surface-2, rgba(0,0,0,0.06))" }
+          },
+            allTimePr.maxWeight > 0
+              ? `PR: ${I.je(allTimePr.maxWeight, exercise.weightMode === "perSide")}${allTimePr.max1RM > 0 ? ` (e1RM ${allTimePr.max1RM}kg)` : ""}`
+              : `PR: ${allTimePr.maxReps}${exercise.metric === "seconds" ? " sec" : " reps"}`
+          )
+        ),
+        recentSessions.length > 0
+          ? h("div", { style: { display: "grid", gap: 3 } },
+              recentSessions.map(sess => {
+                const rep = sess.representative || {};
+                const weightPart = !sess.isBodyweight && sess.maxWeight > 0 ? `${I.je(sess.maxWeight, exercise.weightMode === "perSide")} · ` : "";
+                const feelingPart = sess.feeling ? ` · ${FEELING_LABELS[sess.feeling] || sess.feeling}` : (sess.rpe != null ? ` · RPE ${sess.rpe}` : "");
+                return h("div", { key: sess.date, style: { fontSize: 13 } },
+                  `${sess.date} · ${weightPart}${sess.totalSets} × ${rep.reps || 0}${exercise.metric === "seconds" ? " sec" : ""}${feelingPart}`
+                );
+              })
+            )
+          : h("div", null,
+              `${previous.date} · ${previous.weight != null ? I.je(previous.weight, exercise.weightMode === "perSide") + " · " : ""}${previous.sets} × ${previous.reps}${exercise.metric === "seconds" ? " sec" : ""}`,
+              previous.feeling ? ` · ${FEELING_LABELS[previous.feeling] || previous.feeling}` :
+                previous.rpe != null ? ` · RPE ${previous.rpe}` : ""
+            )
       ),
       h("div", { className: "hg-fields" },
         h(Field, { label: `Weight (${exercise.unit}${exercise.weightMode === "perSide" ? " each" : ""})` },
@@ -3971,8 +3997,29 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
 
   function HistoryView({ personId, data, updateData, showToast }) {
     const [editor, setEditor] = useState(null);
+    const [searchQuery, setSearchQuery] = useState("");
+    const [typeFilter, setTypeFilter] = useState("all");
+    const [visibleLimit, setVisibleLimit] = useState(50);
     const logsList = Array.isArray(data?.logs) ? data.logs : [];
-    const sorted = [...logsList].sort((a, b) => b.date.localeCompare(a.date) || String(b.id).localeCompare(String(a.id))).slice(0, 50);
+    const sortedAll = [...logsList].sort((a, b) => b.date.localeCompare(a.date) || String(b.id).localeCompare(String(a.id)));
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = sortedAll.filter(log => {
+      if (typeFilter === "exercise" && log.type === "run") return false;
+      if (typeFilter === "run" && log.type !== "run") return false;
+      if (typeFilter === "pr" && !(log.type === "exercise" && I.ye(logsList, log.exerciseId, log))) return false;
+      if (q) {
+        const found = log.type === "exercise" ? findExercise(data, log.sessionId, log.exerciseId) : null;
+        const haystack = [
+          log.exerciseName,
+          found?.exercise?.name,
+          log.notes,
+          log.date
+        ].filter(Boolean).join(" ").toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      return true;
+    });
+    const sorted = filtered.slice(0, visibleLimit);
 
     async function remove(log) {
       if (!window.confirm("Delete this history entry? This cannot be undone.")) return;
@@ -3992,12 +4039,43 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         h("h1", null, "History"),
         h("p", null, "Review workouts or add a manual and backdated entry.")
       ),
-      h("div", { className: "hg-actions", style: { margin: "0 0 16px" } },
-        h(Button, { primary: true, onClick: () => setEditor({ mode: "new" }) }, "Add past entry")
+      h("div", { className: "hg-actions", style: { margin: "0 0 12px", justifyContent: "space-between", flexWrap: "wrap", gap: 8 } },
+        h(Button, { primary: true, onClick: () => setEditor({ mode: "new" }) }, "Add past entry"),
+        h("span", { style: { fontSize: 13, color: "var(--hg-text-2)", alignSelf: "center" } },
+          `${filtered.length} ${filtered.length === 1 ? "entry" : "entries"}`
+        )
+      ),
+      logsList.length > 0 && h("div", { className: "hg-card", style: { marginBottom: 14, padding: 12, display: "grid", gap: 10 } },
+        h("input", {
+          type: "search",
+          className: "hg-input",
+          placeholder: "Search exercises, notes, or date (YYYY-MM-DD)...",
+          value: searchQuery,
+          onChange: e => {
+            setSearchQuery(e.target.value);
+            setVisibleLimit(50);
+          }
+        }),
+        h("div", { className: "hg-segment", style: { gridTemplateColumns: "repeat(4, 1fr)" } },
+          [
+            { key: "all", label: "All" },
+            { key: "exercise", label: "Strength" },
+            { key: "run", label: "Runs" },
+            { key: "pr", label: "PRs" }
+          ].map(opt => h("button", {
+            key: opt.key,
+            type: "button",
+            "aria-pressed": typeFilter === opt.key ? "true" : "false",
+            onClick: () => {
+              setTypeFilter(opt.key);
+              setVisibleLimit(50);
+            }
+          }, opt.label))
+        )
       ),
       sorted.length === 0 ? h("div", { className: "hg-card hg-empty" },
-        h("h2", null, "No workouts logged yet"),
-        h("p", null, "Completed exercises will appear here.")
+        h("h2", null, logsList.length === 0 ? "No workouts logged yet" : "No matching entries"),
+        h("p", null, logsList.length === 0 ? "Completed exercises will appear here." : "Try clearing your search or switching filters.")
       ) : h("div", { className: "hg-card" },
         sorted.map(log => {
           const found = log.type === "exercise" ? findExercise(data, log.sessionId, log.exerciseId) : null;
@@ -4018,7 +4096,10 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
               h("button", { className: "hg-link-button", type: "button", style: { color: "var(--hg-danger)" }, onClick: () => remove(log) }, "Delete")
             )
           );
-        })
+        }),
+        filtered.length > visibleLimit && h("div", { style: { marginTop: 12, textAlign: "center" } },
+          h(Button, { onClick: () => setVisibleLimit(prev => prev + 50) }, `Show more (${filtered.length - visibleLimit} remaining)`)
+        )
       ),
       editor && h(HistoryEditor, {
         personId, data, initialLog: editor.log || null, updateData, showToast,
@@ -4923,13 +5004,55 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
     const logsList = Array.isArray(data?.logs) ? data.logs : [];
     const completedMonth = logsList.filter(log => (log.date || "").slice(0, 7) === (I.W ? I.W() : new Date().toISOString()).slice(0, 7)).length;
 
-    // 1. Ingest flat schema logs and legacy multi-exercise logs
-    // Handling flat sets (sets: 3, reps: 10, weight: null) and array sets (sets: [{ reps: 10, weight: 12.5 }])
+    // 1. Ingest flat schema logs, legacy multi-exercise logs, and run logs
     const flatLogs = [];
+    const runLogs = [];
+    const idToActiveEx = new Map();
+    const normToActiveExId = new Map();
+    const runSessionNames = new Map();
+    (Array.isArray(data?.sessions) ? data.sessions : []).forEach(s => {
+      if (!s) return;
+      if (s.type === "run") runSessionNames.set(s.id, s.name || "Run");
+      (s.groups || []).forEach(g => {
+        (g.exercises || []).forEach(ex => {
+          if (!ex?.id) return;
+          idToActiveEx.set(ex.id, ex);
+          const norm = normalizeExerciseName(ex.name);
+          if (norm && !normToActiveExId.has(norm)) normToActiveExId.set(norm, ex.id);
+        });
+      });
+    });
+
+    const calcTonnage = (setsArr, isBw) => {
+      if (typeof HG_PHYSIO_ENGINE !== "undefined" && typeof HG_PHYSIO_ENGINE.computeSessionTonnage === "function") {
+        return HG_PHYSIO_ENGINE.computeSessionTonnage(setsArr, isBw);
+      }
+      if (isBw) return setsArr.reduce((sum, s) => sum + (Number(s.reps) || 0), 0);
+      return Math.round(setsArr.reduce((sum, s) => sum + (s.weight > 0 ? s.weight * s.reps : 0), 0) * 10) / 10;
+    };
+
     logsList.forEach(log => {
       if (!log) return;
       if (log.type === "run" || log.sessionId === "run") {
-        // Excluded from strength exercise picker as per specification
+        const dist = Number(log.distance);
+        const dur = Number(log.duration);
+        const runId = log.sessionId || log.exerciseId || "run";
+        runLogs.push({
+          id: log.id,
+          parentId: log.id,
+          type: "run",
+          canonicalKey: `run:${runId}`,
+          canonicalName: runSessionNames.get(runId) || log.exerciseName || "Run",
+          date: log.date || "",
+          timestamp: log.timestamp || (log.date ? new Date(log.date).getTime() : 0),
+          distance: Number.isFinite(dist) ? dist : 0,
+          duration: Number.isFinite(dur) ? dur : 0,
+          pace: (Number.isFinite(dist) && dist > 0 && Number.isFinite(dur) && dur > 0)
+            ? Math.round((dur / dist) * 100) / 100
+            : 0,
+          effort: log.effort || "",
+          notes: log.notes || ""
+        });
         return;
       }
 
@@ -4978,15 +5101,21 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         }
 
         const isBodyweight = maxWeight === 0;
-        // Volume: For weighted logs: Total Reps * Max Weight. For bodyweight logs: Total Reps.
-        const volume = isBodyweight ? totalReps : (totalReps * maxWeight);
+        const volume = calcTonnage(setsArray, isBodyweight);
+        const norm = normalizeExerciseName(rawName);
+        const canonicalId = entryRaw.exerciseId || normToActiveExId.get(norm) || null;
+        const activeEx = canonicalId ? idToActiveEx.get(canonicalId) : null;
+        const canonicalKey = canonicalId ? `ex:${canonicalId}` : `name:${norm || formatExerciseDisplayName(rawName).toLowerCase()}`;
+        const canonicalName = activeEx?.name || formatExerciseDisplayName(rawName);
 
         flatLogs.push({
           id: entryRaw.id || parentDocId,
           parentId: parentDocId,
           type: entryRaw.type || inheritedMeta.type || "exercise",
           sessionId: entryRaw.sessionId || inheritedMeta.sessionId,
-          exerciseId: entryRaw.exerciseId,
+          exerciseId: canonicalId || entryRaw.exerciseId,
+          canonicalKey,
+          canonicalName,
           exerciseName: rawName,
           date,
           timestamp,
@@ -5019,41 +5148,56 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
       }
     });
 
-    // 2. Extract unique sanitized exercise names alphabetically, grouping case-insensitively
-    // Does NOT filter out weight === null; includes every distinct exercise
-    const nameGroupMap = new Map(); // normalized lower-case key -> { canonicalName, entries: [] }
+    // 2. Group by canonical exerciseId (with normalizedName fallback) + include run logs
+    const groupMap = new Map();
     flatLogs.forEach(entry => {
-      const cleanName = formatExerciseDisplayName(entry.exerciseName);
-      const key = cleanName.toLowerCase();
-      if (!nameGroupMap.has(key)) {
-        nameGroupMap.set(key, { canonicalName: cleanName, entries: [] });
+      if (!groupMap.has(entry.canonicalKey)) {
+        groupMap.set(entry.canonicalKey, {
+          key: entry.canonicalKey,
+          canonicalName: entry.canonicalName,
+          type: "exercise",
+          entries: []
+        });
       }
-      nameGroupMap.get(key).entries.push(entry);
+      groupMap.get(entry.canonicalKey).entries.push(entry);
+    });
+    runLogs.forEach(entry => {
+      if (!groupMap.has(entry.canonicalKey)) {
+        groupMap.set(entry.canonicalKey, {
+          key: entry.canonicalKey,
+          canonicalName: entry.canonicalName,
+          type: "run",
+          entries: []
+        });
+      }
+      groupMap.get(entry.canonicalKey).entries.push(entry);
     });
 
-    const exerciseGroups = Array.from(nameGroupMap.values()).sort((a, b) => a.canonicalName.localeCompare(b.canonicalName));
-    const exerciseNames = exerciseGroups.map(g => g.canonicalName);
+    const exerciseGroups = Array.from(groupMap.values()).sort((a, b) => a.canonicalName.localeCompare(b.canonicalName));
 
-    // Determine the most recently logged exercise to default to
-    let mostRecentExercise = "";
-    if (flatLogs.length > 0) {
-      const sortedByRecency = [...flatLogs].sort((a, b) => (b.date || "").localeCompare(a.date || "") || (b.timestamp || 0) - (a.timestamp || 0));
+    // Determine the most recently logged item to default to
+    let mostRecentKey = "";
+    const allDatedEntries = [...flatLogs, ...runLogs];
+    if (allDatedEntries.length > 0) {
+      const sortedByRecency = [...allDatedEntries].sort((a, b) => (b.date || "").localeCompare(a.date || "") || (b.timestamp || 0) - (a.timestamp || 0));
       if (sortedByRecency[0]) {
-        mostRecentExercise = formatExerciseDisplayName(sortedByRecency[0].exerciseName);
+        mostRecentKey = sortedByRecency[0].canonicalKey;
       }
     }
 
     const [selectedExercise, setSelectedExercise] = useState("");
 
-    // Fallback selection: selected, or most recent, or first alphabetically
-    const currentExercise = (selectedExercise && exerciseNames.some(n => n.toLowerCase() === selectedExercise.toLowerCase()))
-      ? exerciseNames.find(n => n.toLowerCase() === selectedExercise.toLowerCase())
-      : (mostRecentExercise && exerciseNames.some(n => n.toLowerCase() === mostRecentExercise.toLowerCase()))
-        ? exerciseNames.find(n => n.toLowerCase() === mostRecentExercise.toLowerCase())
-        : (exerciseNames[0] || "");
+    // Fallback selection: selected key, or most recent key, or first alphabetically
+    const currentGroup = (selectedExercise && groupMap.has(selectedExercise))
+      ? groupMap.get(selectedExercise)
+      : (mostRecentKey && groupMap.has(mostRecentKey))
+        ? groupMap.get(mostRecentKey)
+        : (exerciseGroups[0] || null);
+    const currentKey = currentGroup?.key || "";
+    const currentExercise = currentGroup?.canonicalName || "";
+    const isRunGroup = currentGroup?.type === "run";
 
-    // 3. Session aggregation for currentExercise
-    const currentGroup = currentExercise ? nameGroupMap.get(currentExercise.toLowerCase()) : null;
+    // 3. Session aggregation for currentGroup
     const matchingLogs = currentGroup ? currentGroup.entries : [];
 
     // Group entries by date
@@ -5066,9 +5210,11 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
           timestamp: entry.timestamp || (entry.date ? new Date(entry.date).getTime() : 0),
           docIds: new Set(),
           sets: [],
+          runEntries: [],
           notes: [],
           rpe: null,
-          feeling: null
+          feeling: null,
+          effort: null
         });
       }
       const sess = sessionMap.get(dateKey);
@@ -5076,16 +5222,37 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
       if (entry.notes) sess.notes.push(entry.notes);
       if (entry.rpe != null) sess.rpe = entry.rpe;
       if (entry.feeling) sess.feeling = entry.feeling;
-      sess.sets.push(...entry.sets);
+      if (entry.effort) sess.effort = entry.effort;
+      if (isRunGroup) {
+        sess.runEntries.push(entry);
+      } else {
+        sess.sets.push(...entry.sets);
+      }
     });
 
     const sessions = Array.from(sessionMap.values()).map(sess => {
+      if (isRunGroup) {
+        const distance = Math.round(sess.runEntries.reduce((sum, r) => sum + (r.distance || 0), 0) * 100) / 100;
+        const duration = Math.round(sess.runEntries.reduce((sum, r) => sum + (r.duration || 0), 0) * 10) / 10;
+        const pace = (distance > 0 && duration > 0) ? Math.round((duration / distance) * 100) / 100 : 0;
+        return {
+          ...sess,
+          distance,
+          duration,
+          pace,
+          totalSets: sess.runEntries.length,
+          totalReps: 0,
+          maxWeight: 0,
+          isBodyweight: true,
+          volume: 0,
+          max1RM: 0
+        };
+      }
       const totalSets = sess.sets.length;
       const totalReps = sess.sets.reduce((sum, s) => sum + s.reps, 0);
       const maxWeight = sess.sets.length ? Math.max(0, ...sess.sets.map(s => s.weight)) : 0;
       const isBodyweight = maxWeight === 0;
-      // Volume: For weighted logs, compute Total Reps * Max Weight. For bodyweight logs, compute Total Reps.
-      const volume = isBodyweight ? totalReps : (totalReps * maxWeight);
+      const volume = calcTonnage(sess.sets, isBodyweight);
       const max1RM = sess.sets.length ? Math.max(0, ...sess.sets.map(s => calculateBrzycki1RM(s.weight, s.reps))) : 0;
       return {
         ...sess,
@@ -5100,15 +5267,15 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
 
     // Determine if the exercise is Weighted (has at least one entry where weight > 0)
     // or Bodyweight (all entries have weight === null or 0)
-    const isWeightedExercise = sessions.some(s => !s.isBodyweight);
+    const isWeightedExercise = !isRunGroup && sessions.some(s => !s.isBodyweight);
 
     // Dynamic Metric Selection & Toggling
-    // If weighted: default to "maxWeight", toggle to "volume"
-    // If bodyweight: default to "totalReps", toggle to "totalSets"
     const [chartMetric, setChartMetric] = useState(null);
 
     let activeMetric;
-    if (isWeightedExercise) {
+    if (isRunGroup) {
+      activeMetric = (chartMetric === "duration" || chartMetric === "pace" || chartMetric === "distance") ? chartMetric : "distance";
+    } else if (isWeightedExercise) {
       activeMetric = (chartMetric === "volume" || chartMetric === "maxWeight") ? chartMetric : "maxWeight";
     } else {
       activeMetric = (chartMetric === "totalSets" || chartMetric === "totalReps") ? chartMetric : "totalReps";
@@ -5116,7 +5283,16 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
 
     let metricLabel = "";
     let metricUnit = "";
-    if (activeMetric === "maxWeight") {
+    if (activeMetric === "distance") {
+      metricLabel = "Distance";
+      metricUnit = "km";
+    } else if (activeMetric === "duration") {
+      metricLabel = "Duration";
+      metricUnit = "min";
+    } else if (activeMetric === "pace") {
+      metricLabel = "Pace";
+      metricUnit = "min/km";
+    } else if (activeMetric === "maxWeight") {
       metricLabel = "Max Weight";
       metricUnit = "kg";
     } else if (activeMetric === "volume") {
@@ -5138,7 +5314,10 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
     // Chart data mapping
     const chartData = sortedSessionsAsc.map(s => {
       let val = 0;
-      if (activeMetric === "maxWeight") val = s.maxWeight;
+      if (activeMetric === "distance") val = s.distance;
+      else if (activeMetric === "duration") val = s.duration;
+      else if (activeMetric === "pace") val = s.pace;
+      else if (activeMetric === "maxWeight") val = s.maxWeight;
       else if (activeMetric === "volume") val = s.volume;
       else if (activeMetric === "totalReps") val = s.totalReps;
       else if (activeMetric === "totalSets") val = s.totalSets;
@@ -5154,6 +5333,12 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
     // KPI Metrics calculation
     const allSets = sessions.flatMap(s => s.sets);
     const totalSessions = sessions.length;
+
+    // Run stats
+    const totalRunDistance = Math.round(sessions.reduce((sum, s) => sum + (s.distance || 0), 0) * 10) / 10;
+    const longestRun = sessions.length ? Math.max(0, ...sessions.map(s => s.distance || 0)) : 0;
+    const validPaces = sessions.map(s => s.pace).filter(p => p > 0);
+    const bestPace = validPaces.length ? Math.min(...validPaces) : 0;
 
     // Weighted stats
     const topSetWeight = allSets.length ? Math.max(0, ...allSets.map(s => s.weight)) : 0;
@@ -5195,31 +5380,50 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
       ),
 
       // Empty Fallback UI
-      exerciseNames.length === 0 ? h("div", { className: "hg-card hg-empty", style: { marginTop: 14 } },
+      exerciseGroups.length === 0 ? h("div", { className: "hg-card hg-empty", style: { marginTop: 14 } },
         h("h2", null, "No exercise history recorded yet."),
-        h("p", null, "Completed strength exercises will appear here with automated volume tracking, trends, and chronological session histories.")
+        h("p", null, "Completed strength exercises and runs will appear here with automated volume tracking, trends, and chronological session histories.")
       ) : h(React.Fragment, null,
         // Exercise Dropdown Picker
         h("div", { className: "hg-card", style: { marginBottom: 14 } },
-          h("label", { htmlFor: "exercise-progress-select", className: "hg-card-title", style: { display: "block", marginBottom: 8 } }, "Select Exercise"),
+          h("label", { htmlFor: "exercise-progress-select", className: "hg-card-title", style: { display: "block", marginBottom: 8 } }, "Select Exercise or Run"),
           h("select", {
             id: "exercise-progress-select",
             className: "hg-input",
-            value: currentExercise,
+            value: currentKey,
             onChange: e => {
               setSelectedExercise(e.target.value);
               setChartMetric(null); // Reset metric choice so new exercise defaults properly
             },
             style: { cursor: "pointer", fontWeight: 600 }
           },
-            exerciseNames.map(name =>
-              h("option", { key: name, value: name }, name)
+            exerciseGroups.map(group =>
+              h("option", { key: group.key, value: group.key },
+                group.type === "run" ? `${group.canonicalName} (Run)` : group.canonicalName
+              )
             )
           )
         ),
 
         // KPI Metrics Grid
-        isWeightedExercise ? h("div", { className: "hg-stats", style: { gridTemplateColumns: "repeat(auto-fit, minmax(105px, 1fr))", marginBottom: 14 } },
+        isRunGroup ? h("div", { className: "hg-stats", style: { gridTemplateColumns: "repeat(auto-fit, minmax(105px, 1fr))", marginBottom: 14 } },
+          h("div", { className: "hg-stat" },
+            h("span", null, "Total Distance"),
+            h("strong", null, `${totalRunDistance} km`)
+          ),
+          h("div", { className: "hg-stat" },
+            h("span", null, "Best Pace"),
+            h("strong", null, bestPace > 0 ? `${bestPace} min/km` : "—")
+          ),
+          h("div", { className: "hg-stat" },
+            h("span", null, "Longest Run"),
+            h("strong", null, `${longestRun} km`)
+          ),
+          h("div", { className: "hg-stat" },
+            h("span", null, "Total Runs"),
+            h("strong", null, `${totalSessions}`)
+          )
+        ) : isWeightedExercise ? h("div", { className: "hg-stats", style: { gridTemplateColumns: "repeat(auto-fit, minmax(105px, 1fr))", marginBottom: 14 } },
           h("div", { className: "hg-stat" },
             h("span", null, "Top Set Weight"),
             h("strong", null, `${topSetWeight} kg`)
@@ -5262,8 +5466,12 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
             h("span", { style: { fontSize: 12, color: "var(--hg-text-3)", fontWeight: 500 } }, metricLabel)
           ),
           // Dynamic Metric Toggle Switch
-          h("div", { className: "hg-segment", style: { gridTemplateColumns: "repeat(2, 1fr)", marginBottom: 12 } },
-            (isWeightedExercise ? [
+          h("div", { className: "hg-segment", style: { gridTemplateColumns: isRunGroup ? "repeat(3, 1fr)" : "repeat(2, 1fr)", marginBottom: 12 } },
+            (isRunGroup ? [
+              { key: "distance", label: "Distance (km)" },
+              { key: "duration", label: "Duration (min)" },
+              { key: "pace", label: "Pace (min/km)" }
+            ] : isWeightedExercise ? [
               { key: "maxWeight", label: "Max Weight (kg)" },
               { key: "volume", label: "Total Volume (kg)" }
             ] : [
@@ -5285,6 +5493,28 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         h("div", { style: { marginTop: 18 } },
           h("h2", { style: { fontSize: 17, fontWeight: 750, marginBottom: 10 } }, "Session History"),
           sortedSessionsDesc.length === 0 ? h("div", { className: "hg-card", style: { color: "var(--hg-text-2)", textAlign: "center", padding: 20 } }, "No sessions logged for this exercise.") : sortedSessionsDesc.map(session => {
+            if (isRunGroup) {
+              const sessionHeadline = `${session.distance} km in ${session.duration} min${session.pace > 0 ? ` · ${session.pace} min/km` : ""}`;
+              return h("div", { className: "hg-card", key: session.date, style: { marginBottom: 10 } },
+                h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 4 } },
+                  h("div", null,
+                    h("div", { style: { fontWeight: 700, fontSize: 15 } }, formatSessionDate(session.date)),
+                    h("div", { style: { fontSize: 12, color: "var(--hg-text-2)", marginTop: 2 } }, sessionHeadline)
+                  ),
+                  h("button", {
+                    type: "button",
+                    className: "hg-link-button",
+                    style: { color: "var(--hg-danger)", padding: "4px 8px", fontSize: 13 },
+                    onClick: () => deleteSession(session)
+                  }, "Delete")
+                ),
+                (session.notes.length > 0 || session.effort) && h("div", { style: { marginTop: 8, fontSize: 12, color: "var(--hg-text-2)", borderTop: "1px dashed var(--hg-border)", paddingTop: 6 } },
+                  session.effort ? `Effort: ${session.effort} · ` : "",
+                  session.notes.filter(Boolean).join(" · ")
+                )
+              );
+            }
+
             const first = session.sets[0];
             const allIdentical = session.sets.length > 1 && session.sets.every(s => s.weight === first.weight && s.reps === first.reps);
 
