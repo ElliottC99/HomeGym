@@ -18,6 +18,15 @@
         return { ...res, isDeload: false };
       };
     }
+    if (typeof I.Fe === "function") {
+      const origFe = I.Fe;
+      I.Fe = function (data, session, dateStr, todayStr) {
+        if (window.HG_PHYSIO_ENGINE?.computeSessionStatusWithSubstitutions) {
+          return window.HG_PHYSIO_ENGINE.computeSessionStatusWithSubstitutions(data, session, dateStr, todayStr);
+        }
+        return origFe(data, session, dateStr, todayStr);
+      };
+    }
   }
 
   const h = React.createElement;
@@ -1057,6 +1066,7 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         sets: log.sets != null ? Number(log.sets) : null,
         reps: log.reps != null ? Number(log.reps) : null,
         completed: log.completed ?? true,
+        ...(log.substitutedFromId ? { substitutedFromId: String(log.substitutedFromId) } : {}),
         feeling: log.feeling || rpeToFeeling(log.rpe),
         rpe: log.rpe ?? null,
         notes: log.notes || "",
@@ -3319,12 +3329,13 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
     );
   }
 
-  function ExerciseStep({ personId, data, session, item, weekInfo, date, active, setActive, updateData, showToast, onBack, onSkip, onSaved }) {
+  function ExerciseStep({ personId, data, session, item, stepKey, substitutedFromExercise, seedWeight, weekInfo, date, active, setActive, updateData, showToast, onBack, onSkip, onSaved }) {
     const exercise = item.exercise;
     const logsList = Array.isArray(data?.logs) ? data.logs : [];
+    const slotOriginalId = substitutedFromExercise?.id || exercise.id;
     const sameDay = logsList.find(log =>
-      log.type === "exercise" && log.sessionId === session.id &&
-      log.exerciseId === exercise.id && log.date === date
+      log.type === "exercise" && log.sessionId === session.id && log.date === date &&
+      (log.exerciseId === exercise.id || log.exerciseId === slotOriginalId || log.substitutedFromId === slotOriginalId)
     );
     const history = typeof HG_PHYSIO_ENGINE !== "undefined" && typeof HG_PHYSIO_ENGINE.resolveExerciseHistory === "function"
       ? HG_PHYSIO_ENGINE.resolveExerciseHistory(data, exercise, { excludeId: sameDay?.id, limit: 3 })
@@ -3338,11 +3349,16 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
 
     const recommendation = getExerciseRecommendation({ exercise, data, weekInfo, personId });
 
-    const initialWeight = sameDay?.weight != null ? String(sameDay.weight) :
-      recommendation?.recommendedWeight != null ? String(recommendation.recommendedWeight) :
-      previous?.weight != null ? String(previous.weight) : "";
+    const [swapOpen, setSwapOpen] = useState(false);
+    const [swapScope, setSwapScope] = useState("today");
+    const [customSwapName, setCustomSwapName] = useState("");
 
-    const initialReps = sameDay?.reps != null ? String(sameDay.reps) :
+    const initialWeight = (sameDay?.exerciseId === exercise.id && sameDay?.weight != null) ? String(sameDay.weight) :
+      recommendation?.recommendedWeight != null ? String(recommendation.recommendedWeight) :
+      previous?.weight != null ? String(previous.weight) :
+      seedWeight != null ? String(seedWeight) : "";
+
+    const initialReps = (sameDay?.exerciseId === exercise.id && sameDay?.reps != null) ? String(sameDay.reps) :
       recommendation?.recommendedReps != null ? String(recommendation.recommendedReps) :
       prescribed.reps;
 
@@ -3358,7 +3374,94 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
       setReps(initialReps);
       setFeeling(sameDay?.feeling || rpeToFeeling(sameDay?.rpe));
       setNotes(sameDay?.notes || "");
-    }, [exercise.id, sameDay, recommendation?.recommendedWeight, recommendation?.recommendedReps]);
+    }, [exercise.id, sameDay, recommendation?.recommendedWeight, recommendation?.recommendedReps, seedWeight]);
+
+    const swapAlternatives = typeof HG_PHYSIO_ENGINE !== "undefined" && typeof HG_PHYSIO_ENGINE.getSwapAlternatives === "function"
+      ? HG_PHYSIO_ENGINE.getSwapAlternatives(exercise)
+      : [];
+
+    function applySwap(candidate) {
+      const cleanName = String(candidate?.name || "").trim();
+      if (!cleanName) return;
+      const slugFn = window.HG_PHYSIO_ENGINE?.slugify;
+      const subId = candidate.id || (typeof slugFn === "function" ? slugFn(cleanName) : cleanName.toLowerCase().replace(/[^a-z0-9]+/g, "_"));
+      const subEq = candidate.equipmentType || window.HG_PHYSIO_ENGINE?.inferEquipmentType?.({ name: cleanName }) || "Dumbbell";
+      const subMode = candidate.weightMode || window.HG_PHYSIO_ENGINE?.inferDefaultWeightMode?.(subEq, cleanName) || "total";
+
+      const originalEx = substitutedFromExercise || exercise;
+      const currentW = Number(weight) || Number(previous?.weight) || 0;
+      const carry = window.HG_PHYSIO_ENGINE?.computeSwapStartingWeight
+        ? window.HG_PHYSIO_ENGINE.computeSwapStartingWeight({
+            originalExercise: exercise,
+            originalWeight: currentW,
+            targetCandidate: { ...candidate, id: subId, name: cleanName, equipmentType: subEq, weightMode: subMode },
+            profileData: data
+          })
+        : { weight: null, source: "none" };
+
+      const subEx = {
+        id: subId,
+        name: cleanName,
+        equipmentType: subEq,
+        weightMode: subMode,
+        setsReps: originalEx.setsReps,
+        unit: originalEx.unit || "kg",
+        metric: originalEx.metric,
+        restSec: originalEx.restSec,
+        restNote: originalEx.restNote,
+        note: ""
+      };
+
+      if (swapScope === "today") {
+        const nextSubs = {
+          ...(active.substitutions || {}),
+          [stepKey]: {
+            exercise: subEx,
+            substitutedFromId: originalEx.id,
+            seedWeight: carry.weight
+          }
+        };
+        setActive({ ...active, substitutions: nextSubs, timerEndAt: null });
+        setSwapOpen(false);
+        setCustomSwapName("");
+        showToast(carry.weight != null ? `Swapped for today · Starting at ${carry.weight}${subEx.unit}${subMode === "perSide" ? " each" : ""}` : "Swapped for today");
+      } else {
+        const now = Date.now();
+        updateData(personId, cur => ({
+          ...cur,
+          sessions: (cur.sessions || []).map(s => {
+            if (s.id !== session.id) return s;
+            const replaceEx = ex => (ex.id === originalEx.id ? subEx : ex);
+            const nextGroups = Array.isArray(s.groups)
+              ? s.groups.map(g => ({ ...g, exercises: (g.exercises || []).map(replaceEx) }))
+              : s.groups;
+            const nextExercises = Array.isArray(s.exercises)
+              ? s.exercises.map(replaceEx)
+              : s.exercises;
+            return { ...s, groups: nextGroups, exercises: nextExercises };
+          }),
+          programUpdatedAt: now,
+          updatedAt: now
+        }));
+        const nextSubs = { ...(active.substitutions || {}) };
+        delete nextSubs[stepKey];
+        const nextRoutineSeeds = carry.weight != null
+          ? { ...(active.routineSeeds || {}), [subId]: carry.weight }
+          : (active.routineSeeds || {});
+        setActive({ ...active, substitutions: nextSubs, routineSeeds: nextRoutineSeeds, timerEndAt: null });
+        setSwapOpen(false);
+        setCustomSwapName("");
+        showToast(`Routine updated to ${cleanName}`);
+      }
+    }
+
+    function revertTodaySwap() {
+      if (!active.substitutions?.[stepKey]) return;
+      const nextSubs = { ...active.substitutions };
+      delete nextSubs[stepKey];
+      setActive({ ...active, substitutions: nextSubs, timerEndAt: null });
+      showToast("Reverted to planned exercise");
+    }
 
     function save() {
       const finalSets = sets || prescribed.sets || "3";
@@ -3379,6 +3482,7 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         sets: Number.parseInt(finalSets, 10),
         reps: Number.parseInt(finalReps, 10),
         completed: true,
+        ...(substitutedFromExercise?.id ? { substitutedFromId: substitutedFromExercise.id } : {}),
         feeling,
         rpe: sameDay?.rpe ?? null,
         notes: notes.trim(),
@@ -3401,13 +3505,65 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
 
     return h("div", { className: "hg-card" },
       h("div", { className: "hg-section-label", style: { margin: "0 0 7px" } }, item.groupLabel),
-      h("div", { className: "hg-exercise-heading" },
+      h("div", { className: "hg-exercise-heading", style: { display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 } },
         h("div", null,
           h("div", { className: "hg-card-title" }, exercise.name),
           h("div", { className: "hg-card-copy" },
             exercise.setsReps,
             exercise.restNote && exercise.restNote !== "—" ? ` · rest ${exercise.restNote}` : ""
           )
+        ),
+        h(Button, {
+          ghost: true,
+          onClick: () => setSwapOpen(prev => !prev),
+          style: { minHeight: 34, padding: "5px 10px", fontSize: 13 }
+        }, swapOpen ? "Close" : "Swap")
+      ),
+      substitutedFromExercise && h("div", {
+        style: {
+          display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8,
+          marginTop: 8, padding: "6px 10px", borderRadius: 8,
+          background: "var(--hg-surface-2, rgba(0,0,0,0.05))", fontSize: 12
+        }
+      },
+        h("span", null, `Swapped for today (replaces ${substitutedFromExercise.name})`),
+        h("button", { type: "button", className: "hg-link-button", style: { fontSize: 12 }, onClick: revertTodaySwap }, "Revert")
+      ),
+      swapOpen && h("div", {
+        className: "hg-card",
+        style: { marginTop: 10, padding: 12, background: "var(--hg-surface-2, rgba(0,0,0,0.03))", display: "grid", gap: 10 }
+      },
+        h("div", { className: "hg-segment", style: { gridTemplateColumns: "repeat(2, 1fr)" } },
+          [
+            { key: "today", label: "Just today" },
+            { key: "routine", label: "Update routine" }
+          ].map(opt => h("button", {
+            key: opt.key,
+            type: "button",
+            "aria-pressed": swapScope === opt.key ? "true" : "false",
+            onClick: () => setSwapScope(opt.key)
+          }, opt.label))
+        ),
+        h("div", { style: { display: "flex", flexWrap: "wrap", gap: 6 } },
+          swapAlternatives.map(alt => h("button", {
+            key: alt.id,
+            type: "button",
+            className: "hg-jump-chip",
+            onClick: () => applySwap(alt)
+          }, `${alt.name} · ${alt.equipmentType}`))
+        ),
+        h("div", { style: { display: "flex", gap: 8 } },
+          h("input", {
+            type: "text",
+            className: "hg-input",
+            placeholder: "Or type custom movement...",
+            value: customSwapName,
+            onChange: e => setCustomSwapName(e.target.value)
+          }),
+          h(Button, {
+            disabled: !customSwapName.trim(),
+            onClick: () => applySwap({ name: customSwapName.trim() })
+          }, "Use")
         )
       ),
       exercise.note && h("div", { className: "hg-callout" }, exercise.note),
@@ -3679,12 +3835,19 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         updateData,
         showToast,
       }),
-      step.type === "exercise" && h(ExerciseStep, {
-        key: step.key,
-        personId, data, session, item: step.item, weekInfo, date: active.date,
-        active, setActive, updateData, showToast,
-        onBack: back, onSkip: skip, onSaved: advance,
-      }),
+      step.type === "exercise" && (() => {
+        const sub = active.substitutions?.[step.key];
+        const effectiveItem = sub?.exercise ? { ...step.item, exercise: sub.exercise } : step.item;
+        const substitutedFromExercise = sub?.substitutedFromId ? step.item.exercise : null;
+        return h(ExerciseStep, {
+          key: `${step.key}:${effectiveItem.exercise.id}`,
+          personId, data, session, item: effectiveItem, stepKey: step.key,
+          substitutedFromExercise, seedWeight: sub?.seedWeight ?? active.routineSeeds?.[effectiveItem.exercise.id] ?? null,
+          weekInfo, date: active.date,
+          active, setActive, updateData, showToast,
+          onBack: back, onSkip: skip, onSaved: advance,
+        });
+      })(),
       step.type === "cooldown" && h(ChecklistStep, {
         title: "Cool-down",
         copy: "Finish the session and give yourself a head start on recovery.",
@@ -8213,7 +8376,7 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         const sType = session.type || (session.targetKm ? "run" : "strength");
         const firstIncomplete = sType === "strength"
           ? flattenExercises(session).findIndex(({ exercise }) =>
-              !currentLogs.some(log => log.sessionId === session.id && log.exerciseId === exercise.id && log.date === I.W())
+              !currentLogs.some(log => log.sessionId === session.id && (log.exerciseId === exercise.id || log.substitutedFromId === exercise.id) && log.date === I.W())
             )
           : -1;
         setActive({

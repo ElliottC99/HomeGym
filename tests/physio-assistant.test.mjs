@@ -1180,5 +1180,72 @@ test("U40: deriveSyncReceiptState maps online, queued, offline, and dead-letter 
   assert.equal(HG_PHYSIO_ENGINE.deriveSyncReceiptState({ isOnline: false, syncStatus: "offline", queueCount: 0, deadLetterCount: 0 }).statusText, "Offline");
 });
 
+test("U41: getSwapAlternatives returns equipment-diverse alternatives excluding the current exercise", () => {
+  const alts = HG_PHYSIO_ENGINE.getSwapAlternatives({ id: "barbell_bench_press", name: "Barbell Bench Press" });
+  assert.ok(alts.length >= 3);
+  assert.ok(alts.every(a => a.id !== "barbell_bench_press"));
+  const eqTypes = new Set(alts.map(a => a.equipmentType));
+  assert.ok(eqTypes.has("Dumbbell") && eqTypes.has("Bodyweight"));
+});
+
+test("U42: computeSwapStartingWeight prefers prior log, else scales by equipment and weightMode, else null for custom", () => {
+  const barbellRdl = { id: "rdl", name: "Barbell RDL", equipmentType: "Barbell", weightMode: "total" };
+  const dbRdl = { id: "dumbbell_rdl", name: "Dumbbell RDL", equipmentType: "Dumbbell", weightMode: "perSide", factorFromBarbellTotal: 0.35 };
+
+  // 1. No prior DB RDL log -> scales 80 * 0.35 = 28, ignoring Barbell RDL's 'rdl' log (AE1)
+  const scaled = HG_PHYSIO_ENGINE.computeSwapStartingWeight({
+    originalExercise: barbellRdl,
+    originalWeight: 80,
+    targetCandidate: dbRdl,
+    profileData: {
+      logs: [{ id: "l1", type: "exercise", exerciseId: "rdl", exerciseName: "Barbell RDL", date: "2026-12-01", weight: 80, sets: 3, reps: 8 }]
+    }
+  });
+  assert.deepEqual(scaled, { weight: 28, source: "estimated" });
+
+  // 2. Prior DB Bench log exists -> uses history (AE2)
+  const hist = HG_PHYSIO_ENGINE.computeSwapStartingWeight({
+    originalExercise: { id: "bench", name: "Barbell Bench Press", equipmentType: "Barbell", weightMode: "total" },
+    originalWeight: 70,
+    targetCandidate: { id: "dumbbell_bench_press", name: "Dumbbell Bench Press", equipmentType: "Dumbbell", weightMode: "perSide", factorFromBarbellTotal: 0.35 },
+    profileData: {
+      logs: [{ id: "l2", type: "exercise", exerciseId: "dumbbell_bench_press", exerciseName: "Dumbbell Bench Press", date: "2026-12-05", weight: 22.5, sets: 3, reps: 10 }]
+    }
+  });
+  assert.deepEqual(hist, { weight: 22.5, source: "history" });
+
+  // 3. Custom movement without history -> null (blank)
+  const custom = HG_PHYSIO_ENGINE.computeSwapStartingWeight({
+    originalExercise: barbellRdl,
+    originalWeight: 80,
+    targetCandidate: { id: "kettlebell_swing", name: "Kettlebell Swing", equipmentType: "Dumbbell", weightMode: "total" },
+    profileData: { logs: [] }
+  });
+  assert.deepEqual(custom, { weight: null, source: "none" });
+});
+
+test("U43: computeSessionStatusWithSubstitutions credits substitutedFromId as done and isolates original RDL history", () => {
+  const session = {
+    id: "lower",
+    type: "strength",
+    groups: [{ exercises: [{ id: "rdl", name: "Barbell RDL" }, { id: "squat", name: "Goblet Squat" }] }]
+  };
+  const data = {
+    startDate: "2026-12-01",
+    sessions: [session],
+    logs: [
+      { id: "h0", type: "exercise", sessionId: "lower", exerciseId: "rdl", exerciseName: "Barbell RDL", date: "2026-12-01", weight: 80, sets: 3, reps: 8 },
+      { id: "h1", type: "exercise", sessionId: "lower", exerciseId: "dumbbell_rdl", exerciseName: "Dumbbell RDL", substitutedFromId: "rdl", date: "2026-12-16", weight: 28, sets: 3, reps: 10 },
+      { id: "h2", type: "exercise", sessionId: "lower", exerciseId: "squat", exerciseName: "Goblet Squat", date: "2026-12-16", weight: 24, sets: 3, reps: 10 }
+    ]
+  };
+  assert.equal(HG_PHYSIO_ENGINE.computeSessionStatusWithSubstitutions(data, session, "2026-12-16", "2026-12-16"), "done");
+
+  // Original Barbell RDL history stays isolated at 80kg without mixing in Dumbbell RDL's 28kg
+  const rdlHist = HG_PHYSIO_ENGINE.resolveExerciseHistory(data, { id: "rdl", name: "Barbell RDL" });
+  assert.equal(rdlHist.sessions.length, 1);
+  assert.equal(rdlHist.sessions[0].maxWeight, 80);
+});
+
 
 

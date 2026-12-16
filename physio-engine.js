@@ -160,6 +160,11 @@ export const HG_PHYSIO_ENGINE = {
     if (normTargetId && (normLogName === normTargetId || normLogId === normTargetId)) return true;
     if (normTargetName && (normLogId === normTargetName || normLogName === normTargetName)) return true;
 
+    // If both target and log carry distinct explicit exerciseIds, never cross-match via substring heuristics
+    if (targetId && log.hasExplicitExerciseId && logExId && logExId !== targetId.toLowerCase()) {
+      return false;
+    }
+
     // 4. Substring / acronym heuristics for common gym shorthands:
     // "rdl" matches "barbellrdl", "barbell_rdl"
     if (normTargetId && normLogId && (normTargetId.includes(normLogId) || normLogId.includes(normTargetId))) {
@@ -1639,6 +1644,186 @@ export const HG_PHYSIO_ENGINE = {
       return { statusText: "Connecting…", dotColor: "#3b82f6", glow: false };
     }
     return { statusText: "Local cache", dotColor: "#3b82f6", glow: false };
+  },
+
+  /**
+   * Return curated equipment-diverse swap alternatives for an exercise,
+   * excluding the exercise itself.
+   */
+  getSwapAlternatives(exercise) {
+    const name = String(exercise?.name || "").trim();
+    const norm = this.normalizeName(name);
+    const idNorm = this.normalizeName(exercise?.id || "");
+
+    const groups = [
+      {
+        keywords: ["bench", "chestpress", "floorpress", "pushup", "dip", "pec"],
+        items: [
+          { name: "Barbell Bench Press", equipmentType: "Barbell", weightMode: "total", factorFromBarbellTotal: 1.0 },
+          { name: "Dumbbell Bench Press", equipmentType: "Dumbbell", weightMode: "perSide", factorFromBarbellTotal: 0.35 },
+          { name: "Incline Dumbbell Press", equipmentType: "Dumbbell", weightMode: "perSide", factorFromBarbellTotal: 0.32 },
+          { name: "Cable Chest Press", equipmentType: "Cable", weightMode: "total", factorFromBarbellTotal: 0.7 },
+          { name: "Push-Ups", equipmentType: "Bodyweight", weightMode: "total", factorFromBarbellTotal: 0 }
+        ]
+      },
+      {
+        keywords: ["squat", "goblet", "legpress", "lunge", "splitsquat", "bulgarian"],
+        items: [
+          { name: "Barbell Back Squat", equipmentType: "Barbell", weightMode: "total", factorFromBarbellTotal: 1.0 },
+          { name: "Dumbbell Goblet Squat", equipmentType: "Dumbbell", weightMode: "total", factorFromBarbellTotal: 0.45 },
+          { name: "Dumbbell Bulgarian Split Squat", equipmentType: "Dumbbell", weightMode: "perSide", factorFromBarbellTotal: 0.2 },
+          { name: "Bodyweight Split Squat", equipmentType: "Bodyweight", weightMode: "total", factorFromBarbellTotal: 0 }
+        ]
+      },
+      {
+        keywords: ["rdl", "deadlift", "hipthrust", "hinge", "goodmorning", "hamstring"],
+        items: [
+          { name: "Barbell RDL", equipmentType: "Barbell", weightMode: "total", factorFromBarbellTotal: 1.0 },
+          { name: "Dumbbell RDL", equipmentType: "Dumbbell", weightMode: "perSide", factorFromBarbellTotal: 0.35 },
+          { name: "Barbell Hip Thrust", equipmentType: "Barbell", weightMode: "total", factorFromBarbellTotal: 1.1 },
+          { name: "Single-Leg Glute Bridge", equipmentType: "Bodyweight", weightMode: "total", factorFromBarbellTotal: 0 }
+        ]
+      },
+      {
+        keywords: ["row", "pullup", "pulldown", "chinup", "lat"],
+        items: [
+          { name: "Barbell Bent-Over Row", equipmentType: "Barbell", weightMode: "total", factorFromBarbellTotal: 1.0 },
+          { name: "Single-Arm Dumbbell Row", equipmentType: "Dumbbell", weightMode: "total", factorFromBarbellTotal: 0.4 },
+          { name: "Cable Seated Row", equipmentType: "Cable", weightMode: "total", factorFromBarbellTotal: 0.85 },
+          { name: "Lat Pulldown", equipmentType: "Cable", weightMode: "total", factorFromBarbellTotal: 0.85 },
+          { name: "Inverted Row", equipmentType: "Bodyweight", weightMode: "total", factorFromBarbellTotal: 0 }
+        ]
+      },
+      {
+        keywords: ["ohp", "overhead", "shoulderpress", "arnold", "lateralraise"],
+        items: [
+          { name: "Barbell Overhead Press", equipmentType: "Barbell", weightMode: "total", factorFromBarbellTotal: 1.0 },
+          { name: "Dumbbell Overhead Press", equipmentType: "Dumbbell", weightMode: "perSide", factorFromBarbellTotal: 0.35 },
+          { name: "Cable Shoulder Press", equipmentType: "Cable", weightMode: "total", factorFromBarbellTotal: 0.75 },
+          { name: "Pike Push-Ups", equipmentType: "Bodyweight", weightMode: "total", factorFromBarbellTotal: 0 }
+        ]
+      },
+      {
+        keywords: ["curl", "bicep", "hammer"],
+        items: [
+          { name: "Barbell Bicep Curl", equipmentType: "Barbell", weightMode: "total", factorFromBarbellTotal: 1.0 },
+          { name: "Dumbbell Bicep Curl", equipmentType: "Dumbbell", weightMode: "perSide", factorFromBarbellTotal: 0.38 },
+          { name: "Dumbbell Hammer Curl", equipmentType: "Dumbbell", weightMode: "perSide", factorFromBarbellTotal: 0.4 },
+          { name: "Cable Rope Curl", equipmentType: "Cable", weightMode: "total", factorFromBarbellTotal: 0.8 }
+        ]
+      },
+      {
+        keywords: ["tricep", "pushdown", "skullcrusher", "extension"],
+        items: [
+          { name: "Cable Tricep Pushdown", equipmentType: "Cable", weightMode: "total", factorFromBarbellTotal: 0.8 },
+          { name: "Dumbbell Overhead Tricep Extension", equipmentType: "Dumbbell", weightMode: "total", factorFromBarbellTotal: 0.65 },
+          { name: "EZ-Bar Skullcrusher", equipmentType: "Barbell", weightMode: "total", factorFromBarbellTotal: 1.0 }
+        ]
+      },
+      {
+        keywords: ["plank", "deadbug", "pallof", "bird", "core", "ab", "carry"],
+        items: [
+          { name: "Cable Pallof Press", equipmentType: "Cable", weightMode: "total", factorFromBarbellTotal: 0.5 },
+          { name: "Dumbbell Suitcase Carry", equipmentType: "Dumbbell", weightMode: "total", factorFromBarbellTotal: 0.7 },
+          { name: "Dead Bug", equipmentType: "Bodyweight", weightMode: "total", factorFromBarbellTotal: 0 },
+          { name: "Forearm Plank", equipmentType: "Bodyweight", weightMode: "total", factorFromBarbellTotal: 0 }
+        ]
+      }
+    ];
+
+    const matched = groups.find(g => g.keywords.some(kw => norm.includes(kw) || idNorm.includes(kw)));
+    const pool = matched ? matched.items : [
+      { name: "Dumbbell Alternative", equipmentType: "Dumbbell", weightMode: "perSide", factorFromBarbellTotal: 0.35 },
+      { name: "Cable Alternative", equipmentType: "Cable", weightMode: "total", factorFromBarbellTotal: 0.75 },
+      { name: "Bodyweight Alternative", equipmentType: "Bodyweight", weightMode: "total", factorFromBarbellTotal: 0 }
+    ];
+
+    return pool
+      .map(item => ({
+        ...item,
+        id: this.slugify(item.name)
+      }))
+      .filter(item => this.normalizeName(item.name) !== norm && this.normalizeName(item.id) !== idNorm);
+  },
+
+  /**
+   * Compute starting weight for a swapped exercise:
+   * 1. Use targetCandidate's own logged history if available.
+   * 2. Otherwise scale from originalWeight using equipment + weightMode conversion factors.
+   * 3. Otherwise return null (blank).
+   */
+  computeSwapStartingWeight({ originalExercise, originalWeight, targetCandidate, profileData }) {
+    if (!targetCandidate) return { weight: null, source: "none" };
+    if (targetCandidate.equipmentType === "Bodyweight") return { weight: null, source: "none" };
+
+    const history = this.resolveExerciseHistory(profileData, {
+      id: targetCandidate.id || this.slugify(targetCandidate.name),
+      name: targetCandidate.name
+    }, { limit: 1 });
+    const histWeight = history?.latest?.representative?.weight;
+    if (histWeight != null && Number(histWeight) > 0) {
+      return { weight: Number(histWeight), source: "history" };
+    }
+
+    const origW = Number(originalWeight);
+    const targetFactor = Number(targetCandidate.factorFromBarbellTotal);
+    if (!(origW > 0) || !(targetFactor > 0)) {
+      return { weight: null, source: "none" };
+    }
+
+    const origEq = originalExercise?.equipmentType || this.inferEquipmentType(originalExercise);
+    const origMode = originalExercise?.weightMode || this.inferDefaultWeightMode(origEq, originalExercise?.name);
+    let origFactor = 1.0;
+    if (origEq === "Dumbbell") {
+      origFactor = origMode === "perSide" ? 0.35 : 0.7;
+    } else if (origEq === "Cable" || origEq === "Machine") {
+      origFactor = 0.75;
+    } else if (origEq === "Band") {
+      origFactor = 0.4;
+    } else if (origEq === "Bodyweight") {
+      return { weight: null, source: "none" };
+    }
+
+    const barbellEquiv = origW / origFactor;
+    const rawTarget = barbellEquiv * targetFactor;
+    const rounded = Math.round(rawTarget * 2) / 2;
+    return rounded > 0 ? { weight: rounded, source: "estimated" } : { weight: null, source: "none" };
+  },
+
+  /**
+   * Compute session completion status ("done", "partial", "today", "upcoming", "missed", "n/a")
+   * crediting both direct exerciseId logs and "Just today" substitutions (substitutedFromId).
+   */
+  computeSessionStatusWithSubstitutions(data, session, dateStr, todayStr) {
+    if (!session) return "n/a";
+    const logs = Array.isArray(data?.logs) ? data.logs : [];
+    const sType = session.type || (session.targetKm ? "run" : "strength");
+    if (sType === "run") {
+      if (logs.some(i => i.type === "run" && i.sessionId === session.id && i.date === dateStr)) {
+        return "done";
+      }
+    } else {
+      const ids = [];
+      if (Array.isArray(session.groups) && session.groups.length > 0) {
+        session.groups.forEach(g => (g.exercises || []).forEach(ex => { if (ex?.id) ids.push(ex.id); }));
+      } else if (Array.isArray(session.exercises)) {
+        session.exercises.forEach(ex => { if (ex?.id) ids.push(ex.id); });
+      }
+      if (ids.length === 0) return "n/a";
+
+      const completedSet = new Set();
+      logs.forEach(l => {
+        if (l.date === dateStr && l.sessionId === session.id) {
+          if (l.exerciseId) completedSet.add(l.exerciseId);
+          if (l.substitutedFromId) completedSet.add(l.substitutedFromId);
+        }
+      });
+      const count = ids.filter(id => completedSet.has(id)).length;
+      if (count >= ids.length) return "done";
+      if (dateStr === todayStr) return count > 0 ? "partial" : "today";
+      if (dateStr < todayStr && dateStr >= (data?.startDate || "")) return count > 0 ? "partial" : "missed";
+    }
+    return dateStr > todayStr ? "upcoming" : dateStr < (data?.startDate || "") ? "n/a" : dateStr === todayStr ? "today" : "missed";
   }
 };
 
