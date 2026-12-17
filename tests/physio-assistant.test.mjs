@@ -1247,5 +1247,80 @@ test("U43: computeSessionStatusWithSubstitutions credits substitutedFromId as do
   assert.equal(rdlHist.sessions[0].maxWeight, 80);
 });
 
+test("U44: evaluateReadinessGovernor triggers on sleep <6h, soreness >=4, motivation <=2, or pain/very_hard while ignoring null sleep", () => {
+  const nullSleep = HG_PHYSIO_ENGINE.evaluateReadinessGovernor({
+    readinessLogs: [{ date: "2026-12-17", sleep: null, soreness: 2, motivation: 4 }],
+    date: "2026-12-17"
+  });
+  assert.equal(nullSleep.fatigued, false);
+
+  const depleted = HG_PHYSIO_ENGINE.evaluateReadinessGovernor({
+    readinessLogs: [{ date: "2026-12-17", sleep: 5.5, soreness: 4, motivation: 2 }],
+    previousLog: { feeling: "pain" },
+    date: "2026-12-17"
+  });
+  assert.equal(depleted.fatigued, true);
+  assert.equal(depleted.severity, "high");
+  assert.equal(depleted.reasons.length, 4);
+
+  const noCheckinPainOnly = HG_PHYSIO_ENGINE.evaluateReadinessGovernor({
+    readinessLogs: [],
+    previousLog: { feeling: "very_hard" },
+    date: "2026-12-17"
+  });
+  assert.equal(noCheckinPainOnly.fatigued, true);
+  assert.deepEqual(noCheckinPainOnly.reasons, ["last session rated very hard"]);
+});
+
+test("U45: computeDoubleProgression holds progression on fatigue and snaps -10% Lighten Today to achievable plates (and scales bodyweight)", () => {
+  const rdl = { id: "rdl", name: "Barbell RDL", equipmentType: "Barbell", weightMode: "total", setsReps: "3 × 6–10", unit: "kg" };
+  const logs = [{ id: "l1", date: "2026-12-10", weight: 80, sets: 3, reps: 8, feeling: "good" }];
+  const readinessState = { fatigued: true, reasons: ["sleep 5.5h", "soreness 4/5"], severity: "high" };
+
+  // With [2.5, 5] plates and 20kg bar, 80*0.9 = 72kg snaps down to 70kg (25kg/side)
+  const res = HG_PHYSIO_ENGINE.computeDoubleProgression({
+    exercise: rdl,
+    logs,
+    plates: [2.5, 5],
+    equipmentConfig: { barbellWeight: 20 },
+    readinessState
+  });
+  assert.equal(res.overloadType, "hold_fatigue");
+  assert.equal(res.recommendedWeight, 80);
+  assert.equal(res.recommendedReps, 8);
+  assert.equal(res.fatigueGate.fatigued, true);
+  assert.equal(res.fatigueGate.lightenedTarget.weight, 70);
+
+  // Bodyweight fatigue hold reduces reps by 2 and sets by 1
+  const bw = { id: "pushup", name: "Push-Ups", equipmentType: "Bodyweight", setsReps: "3 × 8–12" };
+  const bwRes = HG_PHYSIO_ENGINE.computeDoubleProgression({
+    exercise: bw,
+    logs: [{ id: "b1", date: "2026-12-10", weight: null, sets: 3, reps: 10, feeling: "good" }],
+    readinessState
+  });
+  assert.equal(bwRes.overloadType, "hold_fatigue");
+  assert.equal(bwRes.recommendedReps, 10); // no +1 rep push (would be 11)
+  assert.equal(bwRes.fatigueGate.lightenedTarget.reps, 8);
+  assert.equal(bwRes.fatigueGate.lightenedTarget.sets, 2);
+});
+
+test("U46: computeDoubleProgression skips lightened: true logs so normal progression resumes from pre-fatigue baseline", () => {
+  const rdl = { id: "rdl", name: "Barbell RDL", equipmentType: "Barbell", weightMode: "total", setsReps: "3 × 6–10", unit: "kg" };
+  const logs = [
+    { id: "l1", date: "2026-12-10", weight: 80, sets: 3, reps: 8, feeling: "good" },
+    { id: "l2", date: "2026-12-14", weight: 70, sets: 3, reps: 8, feeling: "good", lightened: true }
+  ];
+  const recovered = HG_PHYSIO_ENGINE.computeDoubleProgression({
+    exercise: rdl,
+    logs,
+    plates: [2.5, 5],
+    equipmentConfig: { barbellWeight: 20 },
+    readinessState: { fatigued: false, reasons: [], severity: "none" }
+  });
+  assert.equal(recovered.recommendedWeight, 80);
+  assert.equal(recovered.recommendedReps, 9);
+  assert.equal(recovered.overloadType, "maintain");
+});
+
 
 

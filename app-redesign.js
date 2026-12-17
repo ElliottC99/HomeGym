@@ -1067,6 +1067,7 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         reps: log.reps != null ? Number(log.reps) : null,
         completed: log.completed ?? true,
         ...(log.substitutedFromId ? { substitutedFromId: String(log.substitutedFromId) } : {}),
+        lightened: Boolean(log.lightened),
         feeling: log.feeling || rpeToFeeling(log.rpe),
         rpe: log.rpe ?? null,
         notes: log.notes || "",
@@ -2921,17 +2922,32 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
     return possible.slice(0, count);
   }
 
-  function getExerciseRecommendation({ exercise, data, weekInfo, personId }) {
+  function getExerciseRecommendation({ exercise, data, weekInfo, personId, date }) {
     if (!exercise) return null;
     const equipmentConfig = getEquipmentConfig(data, personId);
     const plates = equipmentConfig.plates;
-    const logs = findLogsForExercise(data?.logs || [], exercise);
+    const logs = [...findLogsForExercise(data?.logs || [], exercise)].sort((a, b) =>
+      (b?.date || "").localeCompare(a?.date || "") || ((Number(b?.timestamp) || 0) - (Number(a?.timestamp) || 0))
+    );
+    const targetDate = date || (I.W ? I.W() : new Date().toISOString().slice(0, 10));
+    const readinessLogs = typeof getMetricsData === "function" ? getMetricsData("readiness", personId, data) : (data?.readinessLogs || []);
+    const sleepLogs = typeof getMetricsData === "function" ? getMetricsData("sleep", personId, data) : (data?.sleepLogs || []);
+    const readinessState = window.HG_PHYSIO_ENGINE?.evaluateReadinessGovernor
+      ? window.HG_PHYSIO_ENGINE.evaluateReadinessGovernor({
+          readinessLogs,
+          sleepLogs,
+          previousLog: logs[0] || null,
+          date: targetDate
+        })
+      : null;
+
     if (window.HG_PHYSIO_ENGINE?.computeDoubleProgression) {
       return window.HG_PHYSIO_ENGINE.computeDoubleProgression({
         exercise,
         logs,
         plates,
-        equipmentConfig
+        equipmentConfig,
+        readinessState
       });
     }
     return null;
@@ -3347,11 +3363,12 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
     const allTimePr = history?.allTimePr || null;
     const prescribed = parsePrescription(exercise.setsReps);
 
-    const recommendation = getExerciseRecommendation({ exercise, data, weekInfo, personId });
+    const recommendation = getExerciseRecommendation({ exercise, data, weekInfo, personId, date });
 
     const [swapOpen, setSwapOpen] = useState(false);
     const [swapScope, setSwapScope] = useState("today");
     const [customSwapName, setCustomSwapName] = useState("");
+    const [lightenedToday, setLightenedToday] = useState(Boolean(sameDay?.lightened));
 
     const initialWeight = (sameDay?.exerciseId === exercise.id && sameDay?.weight != null) ? String(sameDay.weight) :
       recommendation?.recommendedWeight != null ? String(recommendation.recommendedWeight) :
@@ -3374,6 +3391,7 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
       setReps(initialReps);
       setFeeling(sameDay?.feeling || rpeToFeeling(sameDay?.rpe));
       setNotes(sameDay?.notes || "");
+      setLightenedToday(Boolean(sameDay?.lightened));
     }, [exercise.id, sameDay, recommendation?.recommendedWeight, recommendation?.recommendedReps, seedWeight]);
 
     const swapAlternatives = typeof HG_PHYSIO_ENGINE !== "undefined" && typeof HG_PHYSIO_ENGINE.getSwapAlternatives === "function"
@@ -3483,6 +3501,7 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
         reps: Number.parseInt(finalReps, 10),
         completed: true,
         ...(substitutedFromExercise?.id ? { substitutedFromId: substitutedFromExercise.id } : {}),
+        ...(lightenedToday ? { lightened: true } : {}),
         feeling,
         rpe: sameDay?.rpe ?? null,
         notes: notes.trim(),
@@ -3584,13 +3603,42 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
             onClick: () => {
               setWeight(String(recommendation.recommendedWeight));
               if (recommendation.recommendedReps != null) setReps(String(recommendation.recommendedReps));
+              setLightenedToday(false);
             }
           }, "Use " + recommendation.formattedWeight)
         ),
         h("div", { className: "hg-rec-reason" }, recommendation.reason),
-        Array.isArray(recommendation.plateBreakdown) && recommendation.plateBreakdown.length > 0 && h("div", { className: "hg-rec-reason", style: { marginTop: 4, fontWeight: 600 } },
-          `${exercise.weightMode === "perSide" ? "Plates per handle" : "Plates per side"}: ${recommendation.plateBreakdown.map(p => `${p.count} × ${p.plate}kg`).join(" + ")}`
+        recommendation.fatigueGate?.fatigued && recommendation.fatigueGate?.lightenedTarget && h("div", {
+          style: {
+            marginTop: 8, padding: "8px 10px", borderRadius: 8,
+            background: "rgba(245, 158, 11, 0.12)", display: "flex",
+            justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap"
+          }
+        },
+          h("span", { style: { fontSize: 12, fontWeight: 600, color: "var(--hg-text)" } },
+            `Fatigue governor: ${recommendation.fatigueGate.reasons.join(", ")}`
+          ),
+          h("button", {
+            type: "button",
+            className: "hg-button",
+            style: { minHeight: 32, padding: "4px 10px", fontSize: 12, fontWeight: 700 },
+            onClick: () => {
+              const lt = recommendation.fatigueGate.lightenedTarget;
+              if (lt.weight != null) setWeight(String(lt.weight));
+              if (lt.reps != null) setReps(String(lt.reps));
+              if (lt.sets != null) setSets(String(lt.sets));
+              setLightenedToday(true);
+              showToast(`Lightened today (${lt.label})`);
+            }
+          }, `Lighten Today (${recommendation.fatigueGate.lightenedTarget.label})`)
         ),
+        (() => {
+          const activeBreakdown = (lightenedToday && recommendation.fatigueGate?.lightenedTarget?.plateBreakdown)
+            || recommendation.plateBreakdown;
+          return Array.isArray(activeBreakdown) && activeBreakdown.length > 0 && h("div", { className: "hg-rec-reason", style: { marginTop: 4, fontWeight: 600 } },
+            `${exercise.weightMode === "perSide" ? "Plates per handle" : "Plates per side"}: ${activeBreakdown.map(p => `${p.count} × ${p.plate}kg`).join(" + ")}`
+          );
+        })(),
         recommendation.recommendedWeight != null && recommendation.possibleJumps && recommendation.possibleJumps.length > 0 && h("div", { className: "hg-rec-jumps" },
           h("span", { className: "hg-rec-jumps-title" }, `Possible increases with your ${recommendation.plates.join("kg, ")}kg plates:`),
           recommendation.possibleJumps.map(j =>
@@ -3598,7 +3646,10 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
               key: j.totalWeight,
               type: "button",
               className: `hg-jump-chip${String(weight) === String(j.totalWeight) ? " active" : ""}`,
-              onClick: () => setWeight(String(j.totalWeight))
+              onClick: () => {
+                setWeight(String(j.totalWeight));
+                setLightenedToday(false);
+              }
             }, j.label)
           )
         )
@@ -3634,7 +3685,21 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
       ),
       h("div", { className: "hg-fields" },
         h(Field, { label: `Weight (${exercise.unit}${exercise.weightMode === "perSide" ? " each" : ""})` },
-          h("input", { className: "hg-input", type: "text", inputMode: "decimal", value: weight, onChange: event => setWeight(event.target.value), placeholder: recommendation?.formattedWeight || "Weight" })
+          h("input", {
+            className: "hg-input",
+            type: "text",
+            inputMode: "decimal",
+            value: weight,
+            onChange: event => {
+              const val = event.target.value;
+              setWeight(val);
+              const numVal = Number(val);
+              if (lightenedToday && recommendation?.recommendedWeight != null && Number.isFinite(numVal) && numVal >= recommendation.recommendedWeight) {
+                setLightenedToday(false);
+              }
+            },
+            placeholder: recommendation?.formattedWeight || "Weight"
+          })
         ),
         h(Field, { label: "Sets completed" },
           h("input", { className: "hg-input", type: "number", min: 0, value: sets, onChange: event => setSets(event.target.value) })
@@ -4247,7 +4312,10 @@ const PLATEPLAN_V1_KEY = "plateplan_v1";
           exerciseId: selected.exercise.id, exerciseName: selected.exercise.name,
           normalizedName: normalizeExerciseName(selected.exercise.name),
           date, weight: I.Ae(weight), sets: Number(sets),
-          reps: Number(reps), completed: true, feeling, rpe: initialLog?.rpe ?? null, notes: notes.trim(),
+          reps: Number(reps), completed: true,
+          ...(initialLog?.lightened ? { lightened: true } : {}),
+          ...(initialLog?.substitutedFromId ? { substitutedFromId: initialLog.substitutedFromId } : {}),
+          feeling, rpe: initialLog?.rpe ?? null, notes: notes.trim(),
           timestamp: Date.now()
         };
       }

@@ -1143,16 +1143,106 @@ export const HG_PHYSIO_ENGINE = {
     return { sets, reps };
   },
 
-  computeDoubleProgression({ exercise, logs = [], plates = [1.5, 2.5, 5], equipmentConfig = {} }) {
+  evaluateReadinessGovernor({ readinessLogs = [], sleepLogs = [], previousLog = null, date = "" } = {}) {
+    const reasons = [];
+    const addReason = msg => {
+      if (msg && !reasons.includes(msg)) reasons.push(msg);
+    };
+    const numOrNull = v => (v != null && v !== "" && Number.isFinite(Number(v))) ? Number(v) : null;
+
+    const rToday = Array.isArray(readinessLogs) && date
+      ? readinessLogs.find(r => r && r.date === date)
+      : null;
+    const sToday = Array.isArray(sleepLogs) && date
+      ? sleepLogs.find(s => s && s.date === date)
+      : null;
+
+    const sleepHours = numOrNull(rToday?.sleep ?? rToday?.sleepHours ?? sToday?.totalHours ?? sToday?.sleep);
+    const soreness = numOrNull(rToday?.soreness);
+    const motivation = numOrNull(rToday?.motivation);
+
+    if (sleepHours != null && sleepHours < 6) {
+      addReason(`sleep ${sleepHours}h`);
+    }
+    if (soreness != null && soreness >= 4) {
+      addReason(`soreness ${soreness}/5`);
+    }
+    if (motivation != null && motivation > 0 && motivation <= 2) {
+      addReason(`low motivation ${motivation}/5`);
+    }
+
+    if (previousLog) {
+      const feel = previousLog.feeling || (previousLog.rpe != null ? this._rpeToFeeling(previousLog.rpe) : "");
+      if (feel === "pain") addReason("last session rated pain");
+      else if (feel === "very_hard") addReason("last session rated very hard");
+    }
+
+    return {
+      fatigued: reasons.length > 0,
+      reasons,
+      severity: reasons.length >= 2 || reasons.includes("last session rated pain") ? "high" : (reasons.length === 1 ? "moderate" : "none")
+    };
+  },
+
+  snapDownToAchievableWeight(targetWeight, exercise, plates = [1.5, 2.5, 5], equipmentConfig = {}) {
+    const target = Number(targetWeight);
+    if (!Number.isFinite(target) || target <= 0) return 0;
+
+    const isPerSide = exercise?.weightMode === "perSide";
+    const eqType = this.inferEquipmentType(exercise);
+    const hasPlateBar = (eqType === "Barbell" && !isPerSide) || (eqType === "Dumbbell" && isPerSide);
+    const rawBar = Number(equipmentConfig?.barbellWeight);
+    const rawHandle = Number(equipmentConfig?.dbHandleWeight);
+    const baseWeight = eqType === "Barbell" && !isPerSide
+      ? (Number.isFinite(rawBar) && rawBar > 0 ? rawBar : 20)
+      : (eqType === "Dumbbell" && isPerSide ? (Number.isFinite(rawHandle) && rawHandle >= 0 ? rawHandle : 2) : 0);
+
+    const validPlates = Array.isArray(plates) ? plates.map(Number).filter(p => Number.isFinite(p) && p > 0) : [];
+    const hasQuarterStep = validPlates.some(p => Math.round((p * 100) % 50) !== 0);
+    const step = hasQuarterStep ? 0.25 : 0.5;
+    const invStep = 1 / step;
+
+    if (!hasPlateBar) {
+      const snapped = Math.floor(target * invStep) / invStep;
+      return snapped > 0 ? snapped : step;
+    }
+
+    if (validPlates.length === 0 || target <= baseWeight) return baseWeight;
+    const isBarbell = eqType === "Barbell" && !isPerSide;
+    const start = Math.floor(target * invStep) / invStep;
+    const maxIterations = 200;
+    let steps = 0;
+    for (let w = start; w >= baseWeight && steps < maxIterations; w = Math.round((w - step) * 100) / 100, steps++) {
+      if (w === baseWeight || this.computePlateBreakdown(w, baseWeight, validPlates, isBarbell) !== null) {
+        return w;
+      }
+    }
+    return baseWeight;
+  },
+
+  computeDoubleProgression({ exercise, logs = [], plates = [1.5, 2.5, 5], equipmentConfig = {}, readinessState = null }) {
     if (!exercise) return null;
     const sortedLogs = [...(Array.isArray(logs) ? logs : [])].sort((a, b) =>
       (b?.date || "").localeCompare(a?.date || "") || ((Number(b?.timestamp) || 0) - (Number(a?.timestamp) || 0))
     );
-    const previous = sortedLogs[0] || null;
+    const latestChronological = sortedLogs[0] || null;
+    const previous = sortedLogs.find(l => !l?.lightened) || latestChronological;
     const isPerSide = exercise.weightMode === "perSide";
     const eqType = this.inferEquipmentType(exercise);
     const { sets: targetSets, minReps, maxReps } = this.parsePrescriptionRange(exercise.setsReps);
     const hasNumericWeight = v => v != null && v !== "" && Number.isFinite(Number(v));
+
+    // Merge readinessState with latestChronological pain/very_hard check (deduplicated)
+    const fatigueReasons = [...(Array.isArray(readinessState?.reasons) ? readinessState.reasons : [])];
+    if (latestChronological) {
+      const latestFeel = latestChronological.feeling || (latestChronological.rpe != null ? this._rpeToFeeling(latestChronological.rpe) : "");
+      if (latestFeel === "pain" && !fatigueReasons.includes("last session rated pain")) {
+        fatigueReasons.push("last session rated pain");
+      } else if (latestFeel === "very_hard" && !fatigueReasons.includes("last session rated very hard")) {
+        fatigueReasons.push("last session rated very hard");
+      }
+    }
+    const isFatigued = Boolean(readinessState?.fatigued || fatigueReasons.length > 0);
 
     let recWeight = null;
     let recReps = minReps;
@@ -1164,13 +1254,22 @@ export const HG_PHYSIO_ENGINE = {
     if (!isWeighted) {
       if (!previous) {
         recReps = minReps;
-        reason = exercise.startLabel || "Bodyweight / Timed baseline";
+        if (isFatigued) {
+          overloadType = "hold_fatigue";
+          reason = `Readiness hold (${fatigueReasons.join(", ")}) — stay at ${recReps}${exercise.metric === "seconds" ? "s" : " reps"}`;
+        } else {
+          reason = exercise.startLabel || "Bodyweight / Timed baseline";
+        }
       } else {
         const feel = previous.feeling || this._rpeToFeeling(previous.rpe);
         const progressable = ["very_easy", "easy", "good_easy", "good"].includes(feel);
         const { sets: doneSets, reps: doneReps } = this._extractLogCompletion(previous);
         const step = exercise.metric === "seconds" ? 5 : 1;
-        if (doneSets >= targetSets && doneReps >= maxReps && progressable) {
+        if (isFatigued) {
+          recReps = doneReps > 0 ? Math.max(minReps, doneReps) : minReps;
+          overloadType = "hold_fatigue";
+          reason = `Readiness hold (${fatigueReasons.join(", ")}) — maintain ${recReps}${exercise.metric === "seconds" ? "s" : " reps"}`;
+        } else if (doneSets >= targetSets && doneReps >= maxReps && progressable) {
           recReps = doneReps + step;
           overloadType = "increase";
           reason = `Progressive overload: +${step}${exercise.metric === "seconds" ? "s" : " rep"} (hit ${doneSets}×${doneReps} cleanly)`;
@@ -1182,6 +1281,17 @@ export const HG_PHYSIO_ENGINE = {
             : `Consolidate at ${recReps}${exercise.metric === "seconds" ? "s" : " reps"} toward ${targetSets}×${maxReps}`;
         }
       }
+      const fatigueGate = isFatigued ? {
+        fatigued: true,
+        reasons: fatigueReasons,
+        severity: fatigueReasons.length >= 2 || fatigueReasons.includes("last session rated pain") ? "high" : "moderate",
+        lightenedTarget: {
+          weight: null,
+          reps: Math.max(1, recReps - (exercise.metric === "seconds" ? 5 : 2)),
+          sets: Math.max(1, targetSets - 1),
+          label: `${Math.max(1, targetSets - 1)} × ${Math.max(1, recReps - (exercise.metric === "seconds" ? 5 : 2))}${exercise.metric === "seconds" ? "s" : " reps"}`
+        }
+      } : null;
       return {
         recommendedWeight: null,
         recommendedReps: recReps,
@@ -1191,15 +1301,21 @@ export const HG_PHYSIO_ENGINE = {
         previousWeight: null,
         possibleJumps: [],
         plateBreakdown: null,
-        plates
+        plates,
+        fatigueGate
       };
     }
 
     if (!previous) {
       recWeight = Number(exercise.startValue);
       recReps = minReps;
-      overloadType = "initial";
-      reason = `Starting plan weight: ${recWeight}${exercise.unit || "kg"} × ${minReps}`;
+      if (isFatigued) {
+        overloadType = "hold_fatigue";
+        reason = `Readiness hold (${fatigueReasons.join(", ")}) — stay at ${recWeight}${exercise.unit || "kg"} × ${minReps}`;
+      } else {
+        overloadType = "initial";
+        reason = `Starting plan weight: ${recWeight}${exercise.unit || "kg"} × ${minReps}`;
+      }
     } else {
       const prevW = Number(previous.weight);
       const feel = previous.feeling || this._rpeToFeeling(previous.rpe);
@@ -1210,7 +1326,12 @@ export const HG_PHYSIO_ENGINE = {
       const widened = prevW > 0 && (smallestInc / prevW) > 0.10;
       const activeMax = widened ? maxReps + 2 : maxReps;
 
-      if (doneSets >= targetSets && doneReps >= activeMax && progressable) {
+      if (isFatigued) {
+        recWeight = prevW;
+        recReps = Math.max(minReps, Math.min(activeMax, doneReps || minReps));
+        overloadType = "hold_fatigue";
+        reason = `Readiness hold (${fatigueReasons.join(", ")}) — maintain ${prevW}${exercise.unit || "kg"} × ${recReps}`;
+      } else if (doneSets >= targetSets && doneReps >= activeMax && progressable) {
         recWeight = Math.round((prevW + smallestInc) * 100) / 100;
         recReps = minReps;
         overloadType = "increase";
@@ -1245,6 +1366,29 @@ export const HG_PHYSIO_ENGINE = {
       return { increment: inc, totalWeight, label: `+${inc}kg (${totalWeight}kg)` };
     });
 
+    let fatigueGate = null;
+    if (isFatigued && recWeight != null) {
+      const lightW = this.snapDownToAchievableWeight(recWeight * 0.9, exercise, plates, equipmentConfig);
+      let lightBreakdown = null;
+      if (eqType === "Barbell" && !isPerSide) {
+        lightBreakdown = this.computePlateBreakdown(lightW, Number(equipmentConfig?.barbellWeight || 20), plates, true);
+      } else if (eqType === "Dumbbell" && isPerSide) {
+        lightBreakdown = this.computePlateBreakdown(lightW, Number(equipmentConfig?.dbHandleWeight || 2), plates, false);
+      }
+      fatigueGate = {
+        fatigued: true,
+        reasons: fatigueReasons,
+        severity: fatigueReasons.length >= 2 || fatigueReasons.includes("last session rated pain") ? "high" : "moderate",
+        lightenedTarget: {
+          weight: lightW,
+          reps: recReps,
+          sets: targetSets,
+          plateBreakdown: lightBreakdown,
+          label: `${lightW}${exercise.unit || "kg"}${isPerSide ? " each" : ""}`
+        }
+      };
+    }
+
     return {
       recommendedWeight: recWeight,
       recommendedReps: recReps,
@@ -1254,7 +1398,8 @@ export const HG_PHYSIO_ENGINE = {
       previousWeight: previous?.weight ?? null,
       possibleJumps,
       plateBreakdown,
-      plates
+      plates,
+      fatigueGate
     };
   },
 
